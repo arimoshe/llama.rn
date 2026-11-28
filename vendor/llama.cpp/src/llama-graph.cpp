@@ -356,6 +356,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
+    res &= s_copy_ident == mctx->s_copy_is_identity(params.ubatch.n_seqs);
 
     return res;
 }
@@ -475,6 +476,10 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     // (e.g. DFlash's KV-injection pass)
     if (self_kq_mask && self_kq_mask->buffer) {
         mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
+    }
+
+    if (self_prev_cell && self_prev_cell->buffer) {
+        mctx->set_input_prev_cell(self_prev_cell, ubatch);
     }
 
     if (self_k_rot && self_k_rot->buffer) {
@@ -1092,6 +1097,10 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
 
+    if (inp_attn->self_prev_cell) {
+        mctx->get_attn()->set_input_prev_cell(inp_attn->self_prev_cell, ubatch);
+    }
+
     if (inp_attn->self_k_rot) {
         mctx->get_attn()->set_input_k_rot(inp_attn->self_k_rot);
     }
@@ -1132,6 +1141,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->s_copy_ident == mctx->get_recr()->s_copy_is_identity(params.ubatch.n_seqs);
 
     return res;
 }
@@ -1175,6 +1185,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->s_copy_ident == mctx->get_recr()->s_copy_is_identity(params.ubatch.n_seqs);
 
     return res;
 }
@@ -1263,6 +1274,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->s_copy_ident == mctx->get_recr()->s_copy_is_identity(params.ubatch.n_seqs);
 
     return res;
 }
@@ -3557,6 +3569,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
+    inp->s_copy_ident = mctx_cur->s_copy_is_identity(n_seqs);
 
     return inp;
 }

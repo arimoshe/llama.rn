@@ -1,0 +1,18 @@
+Olala v1.0 (OVHcloud's olala architecture: Mamba-3 + TPA attention + latent MoE),
+ported from github.com/OVHai-LLM/llama.cpp 55c22dc, CPU parts only. Named z- to apply
+after the other patches of the same files.
+
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1026,7 +1026,10 @@
+             case GGML_OP_RWKV_WKV6:
+             case GGML_OP_GATED_LINEAR_ATTN:
+             case GGML_OP_RWKV_WKV7:
+-            case GGML_OP_SOLVE_TRI: {
++            case GGML_OP_SOLVE_TRI:
++            case GGML_OP_MAMBA3_MIMO:
++            case GGML_OP_GEODESIC:
++            case GGML_OP_OLALA_MOE: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
+             case GGML_OP_GATED_DELTA_NET: {

@@ -1,0 +1,17 @@
+Olala v1.0 (OVHcloud's olala architecture: Mamba-3 + TPA attention + latent MoE),
+ported from github.com/OVHai-LLM/llama.cpp 55c22dc, CPU parts only. Named z- to apply
+after the other patches of the same files.
+
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -177,6 +177,10 @@
+ 
+     int32_t s_copy(int i) const;
+ 
++    // true when the first n cells of the ubatch read their own state (src0 == cell, no rollback slots): the states
++    // can then be updated in place in the cache (no gather); no side effect, unlike s_copy()
++    bool s_copy_is_identity(int n) const;
++
+ private:
+     const llama_memory_status status;
+ 

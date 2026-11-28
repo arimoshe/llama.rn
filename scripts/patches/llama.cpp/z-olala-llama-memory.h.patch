@@ -1,0 +1,16 @@
+Olala v1.0 (OVHcloud's olala architecture: Mamba-3 + TPA attention + latent MoE),
+ported from github.com/OVHai-LLM/llama.cpp 55c22dc, CPU parts only. Named z- to apply
+after the other patches of the same files.
+
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -25,6 +25,9 @@
+     llama_context_type ctx_type;
+ 
+     llama_memory_t mem_other;
++
++    // TPA attention layers (Olala): the KV cache keeps the TPA factors (llama_tpa_cache_type)
++    bool tpa_factored;
+ };
+ 
+ enum llama_memory_status {

@@ -1,0 +1,173 @@
+Olala v1.0 (OVHcloud's olala architecture: Mamba-3 + TPA attention + latent MoE),
+ported from github.com/OVHai-LLM/llama.cpp 55c22dc, CPU parts only. Named z- to apply
+after the other patches of the same files.
+
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -350,6 +350,8 @@
+             return new llama_model_k2_horizon(params);
+         case LLM_ARCH_SPARK2_5:
+             return new llama_model_spark2_5(params);
++        case LLM_ARCH_OLALA:
++            return new llama_model_olala(params);
+         default:
+             throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
+     }
+@@ -1278,6 +1280,7 @@
+ }
+ 
+ llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
++    lazy_cache_mib = params.lazy_cache_mib;
+     if (params.tensor_split != nullptr) {
+         // llama_model_params stores tensor_split as a borrowed pointer, but the model
+         // may need it later for tensor-parallel KV-cache split metadata.
+@@ -1866,18 +1869,26 @@
+                 //     then we could just use metal for all layers
+                 // this allows using partial offloading when the model size exceeds the metal buffer size, but not the RAM size
+                 void * addr = nullptr;
+-                size_t first, last; // NOLINT
+-                ml.get_mapping_range(&first, &last, &addr, idx, ctx);
+-                if (first >= last) {
+-                    continue;
++                std::vector<std::pair<size_t, size_t>> ranges;
++                if (ml.lazy.any() && !ctx_key.lazy) {
++                    // skip the lazily read tensors in between (e.g. the experts of each layer)
++                    ranges = ml.get_mapping_ranges(&addr, idx, ctx);
++                } else {
++                    size_t first, last; // NOLINT
++                    ml.get_mapping_range(&first, &last, &addr, idx, ctx);
++                    if (first < last) {
++                        ranges.emplace_back(first, last);
++                    }
+                 }
+                 const size_t max_size = ggml_get_max_tensor_size(ctx);
+-                ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, (char *) addr + first, last - first, max_size);
+-                if (buf == nullptr) {
+-                    throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
++                for (const auto & [first, last] : ranges) {
++                    ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, (char *) addr + first, last - first, max_size);
++                    if (buf == nullptr) {
++                        throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
++                    }
++                    bufs.emplace_back(buf);
++                    buf_map.emplace(idx, buf);
+                 }
+-                bufs.emplace_back(buf);
+-                buf_map.emplace(idx, buf);
+             }
+         } else {
+             ggml_backend_buffer_t buf;
+@@ -2372,6 +2383,59 @@
+     return layers[il].rope_short;
+ }
+ 
++bool llama_model::tpa_cache_factored(llama_tpa_cache_type type) const {
++    if (arch != LLM_ARCH_OLALA || hparams.olala_tpa_rank == 0) {
++        return false;
++    }
++    // OLALA_TPA_CACHE=full|factored overrides the layout (benchmarks); the log line still reads auto (<effective>)
++    if (const char * e = getenv("OLALA_TPA_CACHE")) {
++        return strcmp(e, "factored") == 0;
++    }
++    switch (type) {
++        case LLAMA_TPA_CACHE_TYPE_FACTORED:
++            return true;
++        case LLAMA_TPA_CACHE_TYPE_FULL:
++            return false;
++        case LLAMA_TPA_CACHE_TYPE_AUTO:
++            break;
++    }
++    // auto: factored when every attention layer is on a device with matrix units (Metal: TENSOR feature, M5 / A19)
++    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++        if (hparams.is_recr(il)) {
++            continue;
++        }
++        ggml_backend_dev_t dev = dev_layer(il);
++        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        auto * get_features = reg ? (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features") : nullptr;
++        bool tensor = false;
++        for (ggml_backend_feature * f = get_features ? get_features(reg) : nullptr; f && f->name; f++) {
++            tensor = tensor || (strcmp(f->name, "TENSOR") == 0 && strcmp(f->value, "1") == 0);
++        }
++        if (!tensor) {
++            return false;
++        }
++    }
++    return true;
++}
++
++const llama_hparams & llama_model::hparams_tpa_factored() const {
++    std::call_once(hparams_tpa_once, [this] {
++        // the KV cache sizes its rows as n_embd_head * n_head_kv: factor rows padded to a multiple of n_head_kv
++        // (ggml_olala_tpa_row_k / _v)
++        const int Hn = (int) hparams.olala_n_noise_heads;
++        const int R  = (int) hparams.olala_tpa_rank;
++        const int Dh = (int) hparams.n_embd_head_k_full;
++        hparams_tpa = std::make_unique<llama_hparams>(hparams);
++        hparams_tpa->n_embd_head_k_full = (uint32_t) (ggml_olala_tpa_row_k(Hn, R, Dh)/Hn);
++        hparams_tpa->n_embd_head_v_full = (uint32_t) (ggml_olala_tpa_row_v(Hn, R, Dh)/Hn);
++        GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE);
++        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
++            GGML_ASSERT(hparams.is_recr(il) || hparams.n_head_kv(il) == (uint32_t) Hn);
++        }
++    });
++    return *hparams_tpa;
++}
++
+ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+     llama_memory_i * res;
+ 
+@@ -2688,6 +2752,12 @@
+                                 return il < hparams.n_layer() && !hparams.is_recr(il);
+                             };
+                         }
++                    } else if (arch == LLM_ARCH_OLALA) {
++                        // V-layers (= !is_recurrent) need both attention K/V AND a
++                        // recurrent slot for token-shift K_prev/V_prev. M-layers
++                        // need only a recurrent slot.
++                        filter_attn = [&](uint32_t il) { return !hparams.is_recr(il); };
++                        filter_recr = [&](uint32_t   ) { return true; };
+                     }
+ 
+                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+@@ -2732,11 +2802,13 @@
+                             /* filter_recr       */ std::move(filter_recr),
+                             /* filter_idx        */ std::move(filter_idx));
+                     } else {
++                        // TPA factored cache (Olala): rows of TPA factors, never transposed (read by GGML_OP_OLALA_TPA_ATTN)
++                        const bool tpa_factored = arch == LLM_ARCH_OLALA && params.tpa_factored;
+                         res = new llama_memory_hybrid(
+                             /* model             */ *this,
+                             /* attn_type_k       */ params.type_k,
+                             /* attn_type_v       */ params.type_v,
+-                            /* attn_v_trans      */ !cparams.flash_attn,
++                            /* attn_v_trans      */ !cparams.flash_attn && !tpa_factored,
+                             /* attn_kv_size      */ cparams.n_ctx_seq,
+                             /* attn_n_pad        */ 1,
+                             /* attn_n_swa        */ hparams.n_swa,
+@@ -2749,7 +2821,8 @@
+                             /* offload           */ cparams.offload_kqv,
+                             /* unified           */ cparams.kv_unified,
+                             /* filter_attn       */ std::move(filter_attn),
+-                            /* filter_recr       */ std::move(filter_recr));
++                            /* filter_recr       */ std::move(filter_recr),
++                            /* attn_hparams      */ tpa_factored ? &hparams_tpa_factored() : nullptr);
+                     }
+                 } else {
+                     llama_kv_cache::layer_filter_cb filter = nullptr;
+@@ -2900,6 +2973,7 @@
+         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
+         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
+         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
++        /*.lazy_cache_mib              =*/ -1,
+         /*.main_gpu                    =*/ 0,
+         /*.tensor_split                =*/ nullptr,
+         /*.progress_callback           =*/ nullptr,
+@@ -3031,6 +3105,7 @@
+         case LLM_ARCH_NEMOTRON_H_MOE:
+         case LLM_ARCH_KIMI_LINEAR:
+         case LLM_ARCH_KIMI_K3:
++        case LLM_ARCH_OLALA:
+             return LLAMA_ROPE_TYPE_NONE;
+ 
+         // use what we call a normal RoPE, operating on pairs of consecutive head values

@@ -138,3 +138,4 @@ endif()
 
 # DSpark block drafts through the app's completion path (plain vs drafted).
 rnllama_test(dspark_probe dspark_probe.cpp NATIVE_SIMD)
+rnllama_test(olala_probe olala_probe.cpp NATIVE_SIMD)

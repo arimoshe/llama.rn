@@ -1,0 +1,68 @@
+Olala v1.0 (OVHcloud's olala architecture: Mamba-3 + TPA attention + latent MoE),
+ported from github.com/OVHai-LLM/llama.cpp 55c22dc, CPU parts only. Named z- to apply
+after the other patches of the same files.
+
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -356,6 +356,7 @@
+ 
+     res &= head == mctx->get_head();
+     res &= rs_z == mctx->get_rs_z();
++    res &= s_copy_ident == mctx->s_copy_is_identity(params.ubatch.n_seqs);
+ 
+     return res;
+ }
+@@ -477,6 +478,10 @@
+         mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
+     }
+ 
++    if (self_prev_cell && self_prev_cell->buffer) {
++        mctx->set_input_prev_cell(self_prev_cell, ubatch);
++    }
++
+     if (self_k_rot && self_k_rot->buffer) {
+         mctx->set_input_k_rot(self_k_rot);
+     }
+@@ -1092,6 +1097,10 @@
+ 
+     mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
+ 
++    if (inp_attn->self_prev_cell) {
++        mctx->get_attn()->set_input_prev_cell(inp_attn->self_prev_cell, ubatch);
++    }
++
+     if (inp_attn->self_k_rot) {
+         mctx->get_attn()->set_input_k_rot(inp_attn->self_k_rot);
+     }
+@@ -1132,6 +1141,7 @@
+ 
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
++    res &= inp_rs->s_copy_ident == mctx->get_recr()->s_copy_is_identity(params.ubatch.n_seqs);
+ 
+     return res;
+ }
+@@ -1175,6 +1185,7 @@
+ 
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
++    res &= inp_rs->s_copy_ident == mctx->get_recr()->s_copy_is_identity(params.ubatch.n_seqs);
+ 
+     return res;
+ }
+@@ -1263,6 +1274,7 @@
+ 
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
++    res &= inp_rs->s_copy_ident == mctx->get_recr()->s_copy_is_identity(params.ubatch.n_seqs);
+ 
+     return res;
+ }
+@@ -3557,6 +3569,7 @@
+ 
+     inp->head = mctx_cur->get_head();
+     inp->rs_z = mctx_cur->get_rs_z();
++    inp->s_copy_ident = mctx_cur->s_copy_is_identity(n_seqs);
+ 
+     return inp;
+ }
