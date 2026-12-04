@@ -576,6 +576,11 @@ struct llama_layer {
     struct ggml_tensor * hc_attn_down   = nullptr;
     struct ggml_tensor * hc_attn_up     = nullptr;
     struct ggml_tensor * hc_attn_inject = nullptr;
+    // qwen4exp: weights that read the same input, merged on convert ([a | b] output rows)
+    struct ggml_tensor * hc_attn_down_inject = nullptr;
+    struct ggml_tensor * hc_ffn_down_inject  = nullptr;
+    struct ggml_tensor * wqkv_z              = nullptr;
+    struct ggml_tensor * ssm_beta_alpha_cat  = nullptr;
     struct ggml_tensor * hc_ffn_norm    = nullptr;
     struct ggml_tensor * hc_ffn_down    = nullptr;
     struct ggml_tensor * hc_ffn_up      = nullptr;

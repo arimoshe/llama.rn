@@ -1,0 +1,20 @@
+Qwen4 (Qwen4-35B-A3B, qwen4exp): files from the current converter (merged [a | b] weights,
+the MTP layer, the 'qwen4' pre-tokenizer). Named z-qwen4 to apply after the other patches of the same files.
+
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index 80892e1c..96ed4f58 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2271,6 +2271,12 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                     tokenizer_pre == "qwen35") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                 clean_spaces = false;
++            } else if (
++                    tokenizer_pre == "qwen4") {
++                // Qwen4 splits like Qwen3.5 but is tiktoken-encoded
++                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
++                ignore_merges = true;
++                clean_spaces = false;
+             } else if (
+                 tokenizer_pre == "stablelm2") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_STABLELM2;
