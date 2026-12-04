@@ -1,11 +1,12 @@
 Qwen4 (Qwen4-35B-A3B, qwen4exp): files from the current converter (merged [a | b] weights,
-the MTP layer, the 'qwen4' pre-tokenizer). Named z-qwen4 to apply after the other patches of the same files.
+the 'qwen4' pre-tokenizer) and MTP drafting from the file's MTP block. Named z-qwen4 to apply
+after the other patches of the same files.
 
 diff --git a/src/llama-model.h b/src/llama-model.h
-index c54e4a1e..11d6f200 100644
+index c54e4a1e..189ccedc 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -576,6 +576,11 @@ struct llama_layer {
+@@ -576,6 +576,15 @@ struct llama_layer {
      struct ggml_tensor * hc_attn_down   = nullptr;
      struct ggml_tensor * hc_attn_up     = nullptr;
      struct ggml_tensor * hc_attn_inject = nullptr;
@@ -14,6 +15,10 @@ index c54e4a1e..11d6f200 100644
 +    struct ggml_tensor * hc_ffn_down_inject  = nullptr;
 +    struct ggml_tensor * wqkv_z              = nullptr;
 +    struct ggml_tensor * ssm_beta_alpha_cat  = nullptr;
++    // qwen4exp MTP block: its own final hyper-connection mixer
++    struct ggml_tensor * nextn_hc_head_norm  = nullptr;
++    struct ggml_tensor * nextn_hc_head_down  = nullptr;
++    struct ggml_tensor * nextn_hc_head_up    = nullptr;
      struct ggml_tensor * hc_ffn_norm    = nullptr;
      struct ggml_tensor * hc_ffn_down    = nullptr;
      struct ggml_tensor * hc_ffn_up      = nullptr;

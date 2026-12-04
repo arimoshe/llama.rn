@@ -1,15 +1,42 @@
 Qwen4 (Qwen4-35B-A3B, qwen4exp): files from the current converter (merged [a | b] weights,
-the MTP layer, the 'qwen4' pre-tokenizer). Named z-qwen4 to apply after the other patches of the same files.
+the 'qwen4' pre-tokenizer) and MTP drafting from the file's MTP block. Named z-qwen4 to apply
+after the other patches of the same files.
 
 diff --git a/src/models/models.h b/src/models/models.h
-index 82fdc9f6..3abed12b 100644
+index 82fdc9f6..d83e1fe4 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -2458,6 +2458,7 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -2450,7 +2450,12 @@ struct llama_model_qwen4exp : public llama_model_base {
+ 
+     struct graph : public llm_build_delta_net_base {
+         graph(const llama_model & model, const llm_graph_params & params);
+-    private:
++    protected:
++        // the helpers alone, graph_mtp builds its own body
++        struct no_build {};
++        graph(const llama_model & model, const llm_graph_params & params, no_build) :
++            llm_build_delta_net_base(params), model(model) {}
++
+         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
+         ggml_tensor * build_hc_mix(
+                     ggml_tensor * x,
+@@ -2458,6 +2463,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                      ggml_tensor * w_down,
                      ggml_tensor * w_up,
                      ggml_tensor * w_inject,
 +                    ggml_tensor * w_down_inject,
                      ggml_tensor ** inject,
                              int   il);
+ 
+@@ -2542,6 +2548,11 @@ struct llama_model_qwen4exp : public llama_model_base {
+         const llama_model & model;
+     };
+ 
++    // MTP draft head: one QSA block after the trunk, fed by the trunk's hc-wide residual
++    struct graph_mtp : public graph {
++        graph_mtp(const llama_model & model, const llm_graph_params & params);
++    };
++
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
  

@@ -581,6 +581,10 @@ struct llama_layer {
     struct ggml_tensor * hc_ffn_down_inject  = nullptr;
     struct ggml_tensor * wqkv_z              = nullptr;
     struct ggml_tensor * ssm_beta_alpha_cat  = nullptr;
+    // qwen4exp MTP block: its own final hyper-connection mixer
+    struct ggml_tensor * nextn_hc_head_norm  = nullptr;
+    struct ggml_tensor * nextn_hc_head_down  = nullptr;
+    struct ggml_tensor * nextn_hc_head_up    = nullptr;
     struct ggml_tensor * hc_ffn_norm    = nullptr;
     struct ggml_tensor * hc_ffn_down    = nullptr;
     struct ggml_tensor * hc_ffn_up      = nullptr;
