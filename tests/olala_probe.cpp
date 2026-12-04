@@ -163,6 +163,47 @@ int main(int argc, char ** argv) {
         }
         return 0;
     }
+    // PROBE_TOOLS: one game-master turn with a tool, its grammar set up as the app's JSI layer does
+    // (PROBE_THINK=1 with thinking on)
+    if (std::getenv("PROBE_TOOLS")) {
+        common_chat_templates_inputs in;
+        in.messages = { msg("system", "You are the game master of a dark-fantasy text adventure. When the player attempts something "
+                                      "risky, call roll_check before narrating. Narrate in second person, 2 short paragraphs."),
+                        msg("user", "I try to climb the crumbling tower wall in the rain to reach the lit window.") };
+        in.add_generation_prompt = true;
+        in.use_jinja = true;
+        in.enable_thinking = std::getenv("PROBE_THINK") != nullptr;
+        in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+        in.parallel_tool_calls = true;
+        in.tools = { { "roll_check", "Roll a skill check for a risky action.",
+                       R"J({"type":"object","properties":{"skill":{"type":"string","description":"the skill tested"},)J"
+                       R"J("difficulty":{"type":"integer","description":"1 (easy) to 5 (hard)"}},"required":["skill","difficulty"]})J" } };
+        const common_chat_params cp = common_chat_templates_apply(tmpls.get(), in);
+        auto & sp = ctx.params.sampling;
+        sp.grammar = cp.grammar.empty() ? common_grammar() : common_grammar(COMMON_GRAMMAR_TYPE_TOOL_CALLS, cp.grammar);
+        sp.grammar_lazy = cp.grammar_lazy;
+        sp.preserved_tokens.clear();
+        for (const auto & t : cp.preserved_tokens) {
+            auto ids = common_tokenize(ctx.ctx, t, false, true);
+            if (ids.size() == 1) sp.preserved_tokens.insert(ids[0]);
+        }
+        sp.grammar_triggers.clear();
+        for (auto tr : cp.grammar_triggers) {
+            if (tr.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD) {
+                auto ids = common_tokenize(ctx.ctx, tr.value, false, true);
+                if (ids.size() == 1) { tr.type = COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN; tr.token = ids[0]; }
+            }
+            sp.grammar_triggers.push_back(tr);
+        }
+        printf("-- format %s, grammar %zu chars, lazy %d, triggers %zu, generation prompt [%s]\n", common_chat_format_name(cp.format),
+               cp.grammar.size(), (int) cp.grammar_lazy, cp.grammar_triggers.size(), cp.generation_prompt.c_str());
+        Out o = run(ctx, cp.prompt, 400);
+        const common_chat_msg pm = parse(cp, o.text, o.gen >= 400);
+        printf("== tool turn: %zu prompt tokens, wrote %zu tok at %.1f tok/s\n-- raw:\n%s\n", o.prompt, o.gen, o.gen / o.t_gen, o.text.c_str());
+        printf("-- parsed: content %zu chars, reasoning %zu chars, %zu tool calls\n", pm.content.size(), pm.reasoning_content.size(), pm.tool_calls.size());
+        for (const auto & tc : pm.tool_calls) printf("   call %s(%s)\n", tc.name.c_str(), tc.arguments.c_str());
+        return 0;
+    }
     std::vector<common_chat_msg> chat = { msg("system", SYSTEM) };
     for (const char * t : TURNS) {
         chat.push_back(msg("user", t));
