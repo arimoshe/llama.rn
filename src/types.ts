@@ -182,6 +182,21 @@ export type NativeContextParams = {
   expert_cache_stats_file?: string
 
   /**
+   * With expert_cache_mb: the expert multiplies of prompt batches of at least
+   * this many tokens run on the Hexagon NPU when the experts are IQ2_XXS,
+   * IQ2_XS, IQ2_S or IQ3_XXS; the CPU's threads prepare the weights, writing
+   * stays on the CPU (fork addition). 0 or absent: off.
+   */
+  npu_prompt_experts?: number
+
+  /**
+   * With npu_prompt_experts: a file rewritten after each NPU op with a line
+   * of counters (ops on the NPU, declined, failed, experts packed, and the
+   * time in begin, pack and on the NPU) (fork addition).
+   */
+  npu_prompt_stats_file?: string
+
+  /**
    * Override model metadata at load (fork addition), keyed as in the GGUF.
    * A whole number is sent as an int, any other number as a float (so a
    * float key cannot be given a whole value here). For
