@@ -62,7 +62,7 @@ void decode_tile(enum ggml_type type, const uint8_t * tile, float out[32][32]) {
 
 struct Mock {
     // what the offload saw
-    std::atomic<long> taken{0}, declined{0}, tiles_checked{0}, tiles_bad{0};
+    std::atomic<long> taken{0}, declined{0}, tiles_checked{0}, tiles_bad{0}, from_cache{0}, from_file{0};
     std::map<std::string, long> reasons;
     double worst_tile_err = 0;  // relative to the row block's largest weight
     int n_threads = 4;
@@ -101,13 +101,16 @@ bool mock_begin(void * vctx, const ggml_tensor * dst) {
     return true;
 }
 
-void mock_pack(void * vctx, int ith, int nth) {
+void mock_pack(void * vctx, const char * const * experts, int ith, int nth) {
     auto * m = (Mock *) vctx;
     const ggml_tensor * src0 = m->dst->src[0];
+    if (ith == 0) {
+        if (experts) m->from_cache++; else m->from_file++;
+    }
     for (size_t u = (size_t) ith; u < m->units.size(); u += (size_t) nth) {
         const int e = m->units[u] / m->n_col_tiles, ct = m->units[u] % m->n_col_tiles;
-        repack_iq_col_tile(src0->type, m->w.data() + (size_t) e * m->matrix_size,
-                           (const uint8_t *) src0->data + (size_t) e * src0->nb[2], src0->ne[0], src0->ne[1], ct);
+        const uint8_t * src = experts ? (const uint8_t *) experts[e] : (const uint8_t *) src0->data + (size_t) e * src0->nb[2];
+        repack_iq_col_tile(src0->type, m->w.data() + (size_t) e * m->matrix_size, src, src0->ne[0], src0->ne[1], ct);
     }
 }
 
@@ -251,7 +254,12 @@ int main(int argc, char ** argv) {
     Run npu = run(model, prompt, n_threads, 24);
     ggml_cpu_set_mmid_offload(nullptr);
 
-    std::printf("offload: %ld ops taken, %ld declined\n", mock.taken.load(), mock.declined.load());
+    std::printf("offload: %ld ops taken, %ld declined; experts packed from the expert cache in %ld, from the file in %ld\n",
+                mock.taken.load(), mock.declined.load(), mock.from_cache.load(), mock.from_file.load());
+    uint64_t hits = 0, misses = 0; size_t used = 0, budget = 0;
+    ggml_cpu_expert_cache_stats(&hits, &misses, &used, &budget);
+    std::printf("expert cache: %llu hits, %llu misses, %.2f of %.2f GB\n", (unsigned long long) hits,
+                (unsigned long long) misses, used / 1e9, budget / 1e9);
     for (const auto & r : mock.reasons) std::printf("  declined %ld: %s\n", r.second, r.first.c_str());
     std::printf("tiles: %ld checked against ggml's dequantization, %ld off by more than 2e-3 (worst %.2e)\n",
                 mock.tiles_checked.load(), mock.tiles_bad.load(), mock.worst_tile_err);

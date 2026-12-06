@@ -2650,23 +2650,15 @@ static void ggml_compute_forward_mul_mat_id(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // a prompt batch: another backend may take it (ggml_cpu_set_mmid_offload), this op's threads packing its weights
+    // a prompt batch: another backend may take it (ggml_cpu_set_mmid_offload). It is handed over below, once the
+    // expert cache has the batch's experts in memory, and this op's threads pack them for it.
+    bool offload = false;
     if (g_mmid_offload.begin && ids->ne[1] >= g_mmid_offload.min_tokens) {
         if (ith == 0) {
             g_mmid_offload_go = g_mmid_offload.begin(g_mmid_offload.ctx, dst);
         }
         ggml_barrier(params->threadpool);
-        if (g_mmid_offload_go) {
-            g_mmid_offload.pack(g_mmid_offload.ctx, ith, nth);
-            ggml_barrier(params->threadpool);
-            if (ith == 0) {
-                g_mmid_offload_go = g_mmid_offload.run(g_mmid_offload.ctx);
-            }
-            ggml_barrier(params->threadpool);
-            if (g_mmid_offload_go) {
-                return;
-            }
-        }
+        offload = g_mmid_offload_go;
     }
 
     const enum ggml_type type = src0->type;
@@ -2711,8 +2703,9 @@ static void ggml_compute_forward_mul_mat_id(
         incr_ptr_aligned(&wdata_cur, (n_as + 1)*sizeof(char *), sizeof(int64_t));
 
     // IQ panel gemm (see iqp.h); per expert eligibility is decided below, but the work buffer is
-    // reserved for the whole node (ggml_graph_plan sizes it without params, use_ref only skips the dispatch)
-    bool iqp = ggml_cpu_iqp_supports_mul_mat_id(dst) && !params->use_ref;
+    // reserved for the whole node (ggml_graph_plan sizes it without params, use_ref only skips the dispatch).
+    // Not with the offload, which takes its experts from the expert cache.
+    bool iqp = ggml_cpu_iqp_supports_mul_mat_id(dst) && !params->use_ref && !offload;
 
     char * iqp_panels = NULL;
 
@@ -2810,6 +2803,19 @@ static void ggml_compute_forward_mul_mat_id(
         }
     }
 #endif
+
+    if (offload) {
+        g_mmid_offload.pack(g_mmid_offload.ctx, expert_ptrs[0] ? expert_ptrs + 1 : NULL, ith, nth);
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            g_mmid_offload_go = g_mmid_offload.run(g_mmid_offload.ctx);
+        }
+        ggml_barrier(params->threadpool);
+        if (g_mmid_offload_go) {
+            return;
+        }
+        // the NPU failed: the CPU computes this op (and the offload declines from now on)
+    }
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];

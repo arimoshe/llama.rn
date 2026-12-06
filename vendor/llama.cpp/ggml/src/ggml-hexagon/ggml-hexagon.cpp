@@ -7922,7 +7922,7 @@ struct ggml_hexagon_mmid_offload {
     std::vector<int32_t>   units;   // expert * n_col_tiles + column tile
     // counters for the log
     uint64_t n_ops = 0, n_declined = 0, n_failed = 0, n_tokens = 0, n_experts = 0;
-    uint64_t us_begin = 0, us_pack = 0, us_run = 0, bytes_packed = 0;
+    uint64_t us_begin = 0, us_reads = 0, us_pack = 0, us_run = 0, bytes_packed = 0;
     const char * last_decline = nullptr;  // why the latest op was left to the CPU
     int64_t  t_pack0 = 0;
     std::string stats_path;   // LLAMA_NPU_PROMPT_STATS_FILE: the counters, rewritten after each op
@@ -8040,19 +8040,15 @@ static bool ggml_hexagon_mmid_begin(void * vctx, const struct ggml_tensor * dst)
     o->src0 = src0;
     o->dst  = (ggml_tensor *) dst;
 
-    // the experts this batch uses, read ahead from storage while the threads start packing
+    // the experts this batch uses (ggml-cpu's expert cache reads them before pack)
     const int n_as = (int) src0->ne[2];
     std::vector<uint8_t> used;
     hex_mmid_used_experts((const int32_t *) o->ids->data, ggml_nelements(o->ids), n_as, used);
     o->units.clear();
-    const long page = sysconf(_SC_PAGESIZE);
     uint64_t n_used = 0;
     for (int e = 0; e < n_as; e++) {
         if (!used[e]) continue;
         n_used++;
-        const uintptr_t beg = (uintptr_t) src0->data + (size_t) e * src0->nb[2];
-        const uintptr_t a0  = beg & ~(uintptr_t) (page - 1);
-        madvise((void *) a0, beg + src0->nb[2] - a0, MADV_WILLNEED);
         for (int ct = 0; ct < o->n_col_tiles; ct++) o->units.push_back(e * o->n_col_tiles + ct);
     }
     o->n_ops++;
@@ -8065,14 +8061,20 @@ static bool ggml_hexagon_mmid_begin(void * vctx, const struct ggml_tensor * dst)
     return true;
 }
 
-static void ggml_hexagon_mmid_pack(void * vctx, int ith, int nth) {
+static void ggml_hexagon_mmid_pack(void * vctx, const char * const * experts, int ith, int nth) {
     auto * o = (ggml_hexagon_mmid_offload *) vctx;
     const ggml_tensor * src0 = o->src0;
+    if (ith == 0) {
+        // the expert cache's reads ended just before; begin to here is that wait
+        const int64_t now = ggml_hexagon_mmid_now_us();
+        o->us_reads += (uint64_t) (now - o->t_pack0);
+        o->t_pack0 = now;
+    }
     for (size_t u = (size_t) ith; u < o->units.size(); u += (size_t) nth) {
         const int e  = o->units[u] / o->n_col_tiles;
         const int ct = o->units[u] % o->n_col_tiles;
-        repack_iq_col_tile(src0->type, (uint8_t *) o->w->data + (size_t) e * o->matrix_size,
-                           (const uint8_t *) src0->data + (size_t) e * src0->nb[2], src0->ne[0], src0->ne[1], ct);
+        const uint8_t * src = experts ? (const uint8_t *) experts[e] : (const uint8_t *) src0->data + (size_t) e * src0->nb[2];
+        repack_iq_col_tile(src0->type, (uint8_t *) o->w->data + (size_t) e * o->matrix_size, src, src0->ne[0], src0->ne[1], ct);
     }
 }
 
@@ -8124,9 +8126,10 @@ static void ggml_backend_hexagon_mmid_offload_stats(void * vctx, char * buf, siz
     auto * o = (ggml_hexagon_mmid_offload *) vctx;
     if (!o || !buf || n == 0) return;
     snprintf(buf, n, "%llu ops on the NPU (declined %llu, failed %llu) · %llu experts packed (%.2f GB) · "
-             "begin %.0f ms, pack %.0f ms, NPU %.0f ms%s%s",
+             "begin %.0f ms, expert reads %.0f ms, pack %.0f ms, NPU %.0f ms%s%s",
              (unsigned long long) o->n_ops, (unsigned long long) o->n_declined, (unsigned long long) o->n_failed,
-             (unsigned long long) o->n_experts, o->bytes_packed / 1e9, o->us_begin / 1e3, o->us_pack / 1e3, o->us_run / 1e3,
+             (unsigned long long) o->n_experts, o->bytes_packed / 1e9, o->us_begin / 1e3, o->us_reads / 1e3,
+             o->us_pack / 1e3, o->us_run / 1e3,
              o->last_decline ? " · last declined: " : "", o->last_decline ? o->last_decline : "");
 }
 

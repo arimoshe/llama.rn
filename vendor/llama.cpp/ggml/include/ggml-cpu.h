@@ -156,11 +156,13 @@ extern "C" {
     // MUL_MAT_ID handed to another backend for prompt batches (the Hexagon NPU's IQ experts): begin runs on one
     // thread and says whether it takes this op, pack runs on every thread of the op (the CPU's threads prepare the
     // weights), run on one thread multiplies and writes dst. A false from begin or run leaves the op to the CPU.
+    // pack gets where each expert's weights are: experts[e] for expert e, from the expert cache (copies, or
+    // slices read for this batch) once its reads are done; NULL when the cache is not in use (src0->data then).
     struct ggml_cpu_mmid_offload {
         void * ctx;
         int    min_tokens;   // batches of fewer tokens stay on the CPU
         bool (*begin)(void * ctx, const struct ggml_tensor * dst);
-        void (*pack)(void * ctx, int ith, int nth);
+        void (*pack)(void * ctx, const char * const * experts, int ith, int nth);
         bool (*run)(void * ctx);
     };
     // NULL turns it off; the struct is copied
