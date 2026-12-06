@@ -1,6 +1,6 @@
 NPU expert offload: hand the op over after ggml-cpu's expert cache has read the batch's experts, and pack
 from its copies (the pointers it hands pack) instead of the mapped file; no synchronous readahead in begin.
-Named zzz-npucache to apply after the zz-npuiq and zzz-npuids patches of the same files.
+Named zzzz-npucache to apply after the zz-npuiq and zzz-npuids patches of the same files.
 
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
 index 6fcc1be8..a5670de2 100644
