@@ -8,6 +8,10 @@
 #include <atomic>
 #include <memory>
 #include <chrono>
+#ifndef _WIN32
+#    include <sys/mman.h>
+#    include <unistd.h>
+#endif
 #include <mutex>
 #include <thread>
 #include <cstddef>
@@ -49,6 +53,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-common.h"
 #include "ggml-hexagon.h"
+#include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "ggml-quants.h"
 #include "htp-opnode.h"
@@ -263,11 +268,19 @@ enum ggml_hexagon_tensor_flags {
     GGML_HEXAGON_TENSOR_FUSEABLE  = (1 << 3),
 };
 
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS: gather tiles (htp/hmx-iq-kernels.h) for the HMX matmul_id path only, driven by
+// ggml-cpu's MUL_MAT_ID offload (ggml_backend_hexagon_mmid_offload_*). supports_op never offers them: the tiles
+// cannot be turned back into ggml blocks, so they must never be a weight another backend falls back on.
+static inline bool ggml_hexagon_is_iq_type(enum ggml_type type) {
+    return type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS;
+}
+
 static inline bool ggml_hexagon_is_repack_type(enum ggml_type type) {
     return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 ||
            type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL ||
            type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q6_K ||
-           type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K;
+           type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+           ggml_hexagon_is_iq_type(type);
 }
 
 // Size of one repacked row in the DSP tiled layout. The Q6_K, Q5_K and Q4_K tiles store uncompressed scales/mins,
@@ -281,6 +294,9 @@ static inline size_t ggml_hexagon_tiled_row_size(enum ggml_type type, int64_t ne
     }
     if (type == GGML_TYPE_Q5_K) {
         return (size_t) (ne0 / 32) * (HTP_MM_WEIGHT_TILE_SIZE_Q5_K / 32);
+    }
+    if (ggml_hexagon_is_iq_type(type)) {
+        return (size_t) (ne0 / 32) * (htp_mm_get_weight_tile_size(type) / 32);
     }
     return ggml_row_size(type, ne0);
 }
@@ -1941,7 +1957,97 @@ static void repack_tiled_q5_K(void * data, const ggml_tensor * t, size_t offset,
     GGML_UNUSED(size);
 }
 
+
+// ** IQ gather tiles (htp/hmx-iq-kernels.h)
+
+// One 32-row x 32-k tile: blk[r] is row r's super-block holding this tile's k range (NULL: a padding row), ib32
+// the 32-weight group of the super-block.
+static void repack_iq_tile(enum ggml_type type, uint8_t * tile, const uint8_t * const * blk, int ib32) {
+    const uint32_t gb = type == GGML_TYPE_IQ3_XXS ? 512 : 256;
+    uint16_t * go = (uint16_t *) tile;
+    uint8_t  * sg = tile + gb;
+    ggml_half * sa = (ggml_half *) (tile + gb + 128);
+    ggml_half * sb = sa + 32;
+    for (int r = 0; r < 32; r++) {
+        const uint8_t * b = blk[r];
+        if (!b) {
+            for (uint32_t g = 0; g < gb / 64; g++) go[g*32 + r] = 0;
+            for (int g = 0; g < 4; g++) sg[g*32 + r] = 0;
+            sa[r] = sb[r] = GGML_FP32_TO_FP16(0.0f);
+            continue;
+        }
+        ggml_half dh; memcpy(&dh, b, sizeof(dh));
+        const float d = GGML_FP16_TO_FP32(dh);
+        if (type == GGML_TYPE_IQ2_XXS) {
+            uint32_t a0, a1;
+            memcpy(&a0, b + 2 + 8*ib32, 4); memcpy(&a1, b + 2 + 8*ib32 + 4, 4);
+            for (int l = 0; l < 4; l++) {
+                go[l*32 + r] = (uint16_t) (((a0 >> 8*l) & 255) * 8);
+                sg[l*32 + r] = ksigns_iq2xs[(a1 >> 7*l) & 127];
+            }
+            sa[r] = sb[r] = GGML_FP32_TO_FP16(d * (0.5f + (a1 >> 28)) * 0.25f);
+        } else if (type == GGML_TYPE_IQ2_XS) {
+            const uint8_t * qs = b + 2, * sc = b + 2 + 64;
+            for (int l = 0; l < 4; l++) {
+                uint16_t q; memcpy(&q, qs + 2*(4*ib32 + l), 2);
+                go[l*32 + r] = (uint16_t) ((q & 511) * 8);
+                sg[l*32 + r] = ksigns_iq2xs[q >> 9];
+            }
+            sa[r] = GGML_FP32_TO_FP16(d * (0.5f + (sc[ib32] & 0xf)) * 0.25f);
+            sb[r] = GGML_FP32_TO_FP16(d * (0.5f + (sc[ib32] >> 4)) * 0.25f);
+        } else if (type == GGML_TYPE_IQ2_S) {
+            const uint8_t * qs = b + 2, * signs = qs + 32, * qh = b + 2 + 64, * sc = qh + 8;
+            for (int l = 0; l < 4; l++) {
+                go[l*32 + r] = (uint16_t) ((qs[4*ib32 + l] | ((qh[ib32] << (8 - 2*l)) & 0x300)) * 8);
+                sg[l*32 + r] = signs[4*ib32 + l];
+            }
+            sa[r] = GGML_FP32_TO_FP16(d * (0.5f + (sc[ib32] & 0xf)) * 0.25f);
+            sb[r] = GGML_FP32_TO_FP16(d * (0.5f + (sc[ib32] >> 4)) * 0.25f);
+        } else { // IQ3_XXS
+            const uint8_t * qs = b + 2 + 8*ib32, * ss = b + 2 + 64;
+            uint32_t a; memcpy(&a, ss + 4*ib32, 4);
+            for (int h = 0; h < 8; h++) go[h*32 + r] = (uint16_t) (qs[h] * 4);
+            for (int l = 0; l < 4; l++) sg[l*32 + r] = ksigns_iq2xs[(a >> 7*l) & 127];
+            sa[r] = sb[r] = GGML_FP32_TO_FP16(d * (0.5f + (a >> 28)) * 0.5f);
+        }
+    }
+}
+
+// The 32-row column tile ct of one matrix (n_rows x ne0 blocks at src) into its n_k_tiles tiles at dst.
+static void repack_iq_col_tile(enum ggml_type type, uint8_t * dst, const uint8_t * src, int64_t ne0, int64_t n_rows, int ct) {
+    const size_t row_size  = ggml_row_size(type, ne0);
+    const size_t bsize     = ggml_type_size(type);
+    const int    n_k_tiles = (int) (ne0 / 32);
+    const size_t tile_size = htp_mm_get_weight_tile_size(type);
+    const uint8_t * blk[32];
+    for (int kt = 0; kt < n_k_tiles; kt++) {
+        const int sb = kt / 8;
+        for (int r = 0; r < 32; r++) {
+            const int64_t row = (int64_t) ct * 32 + r;
+            blk[r] = row < n_rows ? src + row * row_size + sb * bsize : nullptr;
+        }
+        repack_iq_tile(type, dst + ((size_t) ct * n_k_tiles + kt) * tile_size, blk, kt % 8);
+    }
+}
+
+static void repack_iq_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    GGML_ASSERT(offset == 0 && size == ggml_nbytes(t));
+    const int64_t ne0 = t->ne[0], ne1 = t->ne[1];
+    const int n_col_tiles = (int) (hex_round_up(ne1, 32) / 32);
+    const size_t matrix_size = (size_t) n_col_tiles * 32 * ggml_hexagon_tiled_row_size(t->type, ne0);
+    const size_t src_matrix  = (size_t) ne1 * ggml_row_size(t->type, ne0);
+    for (int64_t m = 0; m < t->ne[2] * t->ne[3]; m++) {
+        for (int ct = 0; ct < n_col_tiles; ct++) {
+            repack_iq_col_tile(t->type, (uint8_t *) t->data + m * matrix_size, (const uint8_t *) data + m * src_matrix, ne0, ne1, ct);
+        }
+    }
+}
+
 static void repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t size) {
+    if (ggml_hexagon_is_iq_type(tensor->type)) {
+        repack_iq_tiled(tensor, data, 0, size);
+        return;
+    }
     switch (tensor->type) {
         case GGML_TYPE_Q4_0:
             repack_q4_0_tiled(tensor, data, 0, size);
@@ -4938,7 +5044,9 @@ static void ggml_hexagon_precompute_matmul_params_impl(
     // Check HMX eligibility and try precomputing HMX parameters
     bool hmx_enabled = (sess->n_hmx > 0) && (opt_mm_select >= 2);
     if (hmx_enabled && ggml_hexagon_matmul_is_hmx_eligible(src0, src1, dst, ne01_padded, is_matmul_id, is_batched)) {
-        if (ggml_hexagon_precompute_hmx_mm_params(sess, src0, src1, dst, wtype, ne00_padded, ne01_padded, ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched, src2_size, vtcm_budget, kparams)) {
+        // IQ weights keep their grid table and gather buffers in VTCM too (htp/matmul-ops.c sizes the same way)
+        const size_t hmx_budget = vtcm_budget - (htp_mm_is_iq_type(wtype) ? HTP_MM_IQ_VTCM_OVERHEAD : 0);
+        if (ggml_hexagon_precompute_hmx_mm_params(sess, src0, src1, dst, wtype, ne00_padded, ne01_padded, ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched, src2_size, hmx_budget, kparams)) {
             goto finalize;
         }
     }
@@ -7862,6 +7970,233 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_dev_shared_host_buffer_ty
     return &dev_ctx->host_buffer_type;
 }
 
+
+// ** MUL_MAT_ID offload: IQ experts of prompt batches on the NPU, for ggml-cpu (ggml_cpu_set_mmid_offload)
+//
+// The experts stay in the CPU's memory map (weights streamed from storage); for a prompt batch, ggml-cpu's
+// MUL_MAT_ID hands over: begin (one thread) copies the activations and expert ids into shared buffers and marks
+// the experts the batch uses, pack (every thread) turns those experts into gather tiles in a shared buffer, run
+// (one thread) multiplies on the NPU (HMX matmul_id) and copies the result back. The tiles live only for the op.
+
+struct ggml_hexagon_mmid_offload {
+    ggml_backend_t         be   = nullptr;
+    ggml_hexagon_session * sess = nullptr;
+    ggml_backend_buffer_t  wbuf = nullptr, abuf = nullptr;
+    size_t                 wcap = 0, acap = 0;
+    ggml_context *         ctx  = nullptr;
+    ggml_tensor *          w = nullptr, * a = nullptr, * ids = nullptr, * out = nullptr;
+    ggml_cgraph *          gf = nullptr;
+    int64_t                key[10] = { 0 };
+    bool                   key_ok  = false;
+    const ggml_tensor *    src0 = nullptr;
+    ggml_tensor *          dst  = nullptr;
+    size_t                 matrix_size = 0;
+    int                    n_col_tiles = 0;
+    std::vector<int32_t>   units;   // expert * n_col_tiles + column tile
+    // counters for the log
+    uint64_t n_ops = 0, n_declined = 0, n_failed = 0, n_tokens = 0, n_experts = 0;
+    uint64_t us_begin = 0, us_pack = 0, us_run = 0, bytes_packed = 0;
+    int64_t  t_pack0 = 0;
+    std::string stats_path;   // LLAMA_NPU_PROMPT_STATS_FILE: the counters, rewritten after each op
+};
+
+static void ggml_backend_hexagon_mmid_offload_stats(void * vctx, char * buf, size_t n);
+
+static void ggml_hexagon_mmid_write_stats(ggml_hexagon_mmid_offload * o) {
+    if (o->stats_path.empty()) return;
+    char line[512];
+    ggml_backend_hexagon_mmid_offload_stats(o, line, sizeof(line));
+    const std::string tmp = o->stats_path + ".tmp";
+    FILE * f = fopen(tmp.c_str(), "w");
+    if (!f) return;
+    fputs(line, f);
+    fclose(f);
+    rename(tmp.c_str(), o->stats_path.c_str());
+}
+
+static int64_t ggml_hexagon_mmid_now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static bool ggml_hexagon_mmid_rebuild(ggml_hexagon_mmid_offload * o, const ggml_tensor * src0, const ggml_tensor * src1,
+                                      const ggml_tensor * ids) {
+    if (o->ctx) { ggml_free(o->ctx); o->ctx = nullptr; }
+    o->key_ok = false;
+    ggml_init_params ip = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(8, false), nullptr, true };
+    o->ctx = ggml_init(ip);
+    if (!o->ctx) return false;
+    o->w   = ggml_new_tensor_3d(o->ctx, src0->type, src0->ne[0], src0->ne[1], src0->ne[2]);
+    o->a   = ggml_new_tensor_3d(o->ctx, GGML_TYPE_F32, src1->ne[0], src1->ne[1], src1->ne[2]);
+    o->ids = ggml_new_tensor_2d(o->ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1]);
+    o->out = ggml_mul_mat_id(o->ctx, o->w, o->a, o->ids);
+
+    // the NPU takes it only on its HMX matmul_id path
+    htp_mm_kernel_params kp;
+    ggml_hexagon_precompute_matmul_params(o->sess, o->w, o->a, o->out, &kp);
+    if (kp.kernel_type != HTP_MM_KERNEL_HMX_2D || (size_t) kp.vtcm_size > o->sess->vtcm_size) {
+        GGML_LOG_INFO("ggml-hex: mmid offload: no HMX plan for %s %lldx%lldx%lld x %lld tokens, kept on the CPU\n",
+                      ggml_type_name(src0->type), (long long) src0->ne[0], (long long) src0->ne[1], (long long) src0->ne[2],
+                      (long long) src1->ne[2]);
+        return false;
+    }
+
+    auto buft = ggml_backend_get_default_buffer_type(o->be);
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    o->n_col_tiles = (int) (hex_round_up(src0->ne[1], 32) / 32);
+    o->matrix_size = (size_t) o->n_col_tiles * 32 * ggml_hexagon_tiled_row_size(src0->type, src0->ne[0]);
+    const size_t wsize = o->matrix_size * (size_t) src0->ne[2];
+    const size_t sa = GGML_PAD(ggml_nbytes(o->a), align), si = GGML_PAD(ggml_nbytes(o->ids), align);
+    const size_t asize = sa + si + GGML_PAD(ggml_nbytes(o->out), align);
+    if (wsize > o->wcap) {
+        if (o->wbuf) ggml_backend_buffer_free(o->wbuf);
+        o->wbuf = ggml_backend_buft_alloc_buffer(buft, wsize);
+        o->wcap = o->wbuf ? wsize : 0;
+        if (o->wbuf) ggml_backend_buffer_set_usage(o->wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    if (asize > o->acap) {
+        if (o->abuf) ggml_backend_buffer_free(o->abuf);
+        o->abuf = ggml_backend_buft_alloc_buffer(buft, asize);
+        o->acap = o->abuf ? asize : 0;
+    }
+    if (!o->wbuf || !o->abuf) {
+        GGML_LOG_ERROR("ggml-hex: mmid offload: could not allocate %zu + %zu bytes of shared memory\n", wsize, asize);
+        return false;
+    }
+    uint8_t * wbase = (uint8_t *) ggml_backend_buffer_get_base(o->wbuf);
+    uint8_t * abase = (uint8_t *) ggml_backend_buffer_get_base(o->abuf);
+    if (ggml_backend_tensor_alloc(o->wbuf, o->w,   wbase) != GGML_STATUS_SUCCESS ||
+        ggml_backend_tensor_alloc(o->abuf, o->a,   abase) != GGML_STATUS_SUCCESS ||
+        ggml_backend_tensor_alloc(o->abuf, o->ids, abase + sa) != GGML_STATUS_SUCCESS ||
+        ggml_backend_tensor_alloc(o->abuf, o->out, abase + sa + si) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    // filled by pack, not set_tensor: say so, so the op sees the tiled layout
+    ((ggml_hexagon_tensor_extra *) o->w->extra)->flags |= GGML_HEXAGON_TENSOR_REPACK | GGML_HEXAGON_TENSOR_WEIGHT;
+    o->gf = ggml_new_graph_custom(o->ctx, 8, false);
+    ggml_build_forward_expand(o->gf, o->out);
+    o->key_ok = true;
+    return true;
+}
+
+static bool ggml_hexagon_mmid_begin(void * vctx, const struct ggml_tensor * dst) {
+    auto * o = (ggml_hexagon_mmid_offload *) vctx;
+    const int64_t t0 = ggml_hexagon_mmid_now_us();
+    const ggml_tensor * src0 = dst->src[0], * src1 = dst->src[1], * ids = dst->src[2];
+    if (o->sess->last_error > HTP_STATUS_OK ||
+        !ggml_hexagon_is_iq_type(src0->type) || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) ||
+        !ggml_is_contiguous(ids) || !ggml_is_contiguous(dst) || src0->ne[0] % QK_K != 0 || src0->ne[1] % 32 != 0 ||
+        src0->ne[3] != 1 || src1->ne[3] != 1) {
+        o->n_declined++;
+        return false;
+    }
+    const int64_t key[10] = { src0->type, src0->ne[0], src0->ne[1], src0->ne[2], src1->ne[0], src1->ne[1], src1->ne[2],
+                              ids->ne[0], ids->ne[1], 1 };
+    if (memcmp(key, o->key, sizeof(key)) != 0) {
+        memcpy(o->key, key, sizeof(key));
+        ggml_hexagon_mmid_rebuild(o, src0, src1, ids);
+    }
+    if (!o->key_ok) {
+        o->n_declined++;
+        return false;
+    }
+    memcpy(o->a->data, src1->data, ggml_nbytes(src1));
+    memcpy(o->ids->data, ids->data, ggml_nbytes(ids));
+    o->src0 = src0;
+    o->dst  = (ggml_tensor *) dst;
+
+    // the experts this batch uses, read ahead from storage while the threads start packing
+    const int n_as = (int) src0->ne[2];
+    std::vector<uint8_t> used(n_as, 0);
+    const int32_t * id = (const int32_t *) ids->data;
+    for (int64_t i = 0; i < ggml_nelements(ids); i++) {
+        if (id[i] >= 0 && id[i] < n_as) used[id[i]] = 1;
+    }
+    o->units.clear();
+    const long page = sysconf(_SC_PAGESIZE);
+    uint64_t n_used = 0;
+    for (int e = 0; e < n_as; e++) {
+        if (!used[e]) continue;
+        n_used++;
+        const uintptr_t beg = (uintptr_t) src0->data + (size_t) e * src0->nb[2];
+        const uintptr_t a0  = beg & ~(uintptr_t) (page - 1);
+        madvise((void *) a0, beg + src0->nb[2] - a0, MADV_WILLNEED);
+        for (int ct = 0; ct < o->n_col_tiles; ct++) o->units.push_back(e * o->n_col_tiles + ct);
+    }
+    o->n_ops++;
+    o->n_tokens  += (uint64_t) src1->ne[2];
+    o->n_experts += n_used;
+    o->bytes_packed += n_used * (uint64_t) src0->nb[2];
+    const int64_t t1 = ggml_hexagon_mmid_now_us();
+    o->us_begin += (uint64_t) (t1 - t0);
+    o->t_pack0 = t1;
+    return true;
+}
+
+static void ggml_hexagon_mmid_pack(void * vctx, int ith, int nth) {
+    auto * o = (ggml_hexagon_mmid_offload *) vctx;
+    const ggml_tensor * src0 = o->src0;
+    for (size_t u = (size_t) ith; u < o->units.size(); u += (size_t) nth) {
+        const int e  = o->units[u] / o->n_col_tiles;
+        const int ct = o->units[u] % o->n_col_tiles;
+        repack_iq_col_tile(src0->type, (uint8_t *) o->w->data + (size_t) e * o->matrix_size,
+                           (const uint8_t *) src0->data + (size_t) e * src0->nb[2], src0->ne[0], src0->ne[1], ct);
+    }
+}
+
+static bool ggml_hexagon_mmid_run(void * vctx) {
+    auto * o = (ggml_hexagon_mmid_offload *) vctx;
+    const int64_t t1 = ggml_hexagon_mmid_now_us();
+    o->us_pack += (uint64_t) (t1 - o->t_pack0);
+    ggml_status st = ggml_backend_graph_compute(o->be, o->gf);
+    ggml_backend_synchronize(o->be);
+    if (st != GGML_STATUS_SUCCESS || o->sess->last_error > HTP_STATUS_OK) {
+        o->n_failed++;
+        GGML_LOG_ERROR("ggml-hex: mmid offload: the NPU failed (status %d, error %d); the CPU computes from now on\n",
+                       (int) st, (int) o->sess->last_error);
+        ggml_hexagon_mmid_write_stats(o);
+        return false;
+    }
+    memcpy(o->dst->data, o->out->data, ggml_nbytes(o->dst));
+    o->us_run += (uint64_t) (ggml_hexagon_mmid_now_us() - t1);
+    ggml_hexagon_mmid_write_stats(o);
+    return true;
+}
+
+// For the app: an offload over this Hexagon backend, NULL when it cannot. Register it with ggml_cpu_set_mmid_offload.
+static void * ggml_backend_hexagon_mmid_offload_new(ggml_backend_t be, struct ggml_cpu_mmid_offload * out, int min_tokens) {
+    if (!be || !out) return nullptr;
+    auto * o = new ggml_hexagon_mmid_offload();
+    o->be   = be;
+    o->sess = static_cast<ggml_hexagon_session *>(be->context);
+    if (const char * p = getenv("LLAMA_NPU_PROMPT_STATS_FILE")) o->stats_path = p;
+    out->ctx        = o;
+    out->min_tokens = min_tokens;
+    out->begin      = ggml_hexagon_mmid_begin;
+    out->pack       = ggml_hexagon_mmid_pack;
+    out->run        = ggml_hexagon_mmid_run;
+    return o;
+}
+
+static void ggml_backend_hexagon_mmid_offload_free(void * vctx) {
+    auto * o = (ggml_hexagon_mmid_offload *) vctx;
+    if (!o) return;
+    if (o->ctx)  ggml_free(o->ctx);
+    if (o->wbuf) ggml_backend_buffer_free(o->wbuf);
+    if (o->abuf) ggml_backend_buffer_free(o->abuf);
+    delete o;
+}
+
+// "ops N (declined D, failed F) · T tokens · E experts packed (G GB) · begin/pack/NPU ms"
+static void ggml_backend_hexagon_mmid_offload_stats(void * vctx, char * buf, size_t n) {
+    auto * o = (ggml_hexagon_mmid_offload *) vctx;
+    if (!o || !buf || n == 0) return;
+    snprintf(buf, n, "%llu ops on the NPU (declined %llu, failed %llu) · %llu experts packed (%.2f GB) · "
+             "begin %.0f ms, pack %.0f ms, NPU %.0f ms",
+             (unsigned long long) o->n_ops, (unsigned long long) o->n_declined, (unsigned long long) o->n_failed,
+             (unsigned long long) o->n_experts, o->bytes_packed / 1e9, o->us_begin / 1e3, o->us_pack / 1e3, o->us_run / 1e3);
+}
+
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_dev_shared_host_buffer_type") == 0) {
@@ -7869,6 +8204,15 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
         return (void *) ggml_backend_hexagon_split_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_mmid_offload_new") == 0) {
+        return (void *) ggml_backend_hexagon_mmid_offload_new;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_mmid_offload_free") == 0) {
+        return (void *) ggml_backend_hexagon_mmid_offload_free;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_mmid_offload_stats") == 0) {
+        return (void *) ggml_backend_hexagon_mmid_offload_stats;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *) ggml_backend_hexagon_comm_init;
@@ -7998,6 +8342,14 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     static_assert((unsigned int) HTP_TYPE_MXFP4 == (unsigned int) GGML_TYPE_MXFP4,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ4_NL == (unsigned int) GGML_TYPE_IQ4_NL,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ2_XXS == (unsigned int) GGML_TYPE_IQ2_XXS,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ2_XS == (unsigned int) GGML_TYPE_IQ2_XS,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ2_S == (unsigned int) GGML_TYPE_IQ2_S,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ3_XXS == (unsigned int) GGML_TYPE_IQ3_XXS,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_Q4_K == (unsigned int) GGML_TYPE_Q4_K,
                   "please update hexagon_type to match ggml_type");

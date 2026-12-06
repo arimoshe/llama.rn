@@ -382,6 +382,20 @@ static common_grammar makeGrammar(common_grammar_type type, std::string grammar)
             } else {
                 unsetenv("LLAMA_EXPERT_CACHE_NO_CAP");
             }
+            // MoE multiplies of prompt batches on the NPU (rn-llama.cpp enableNpuPromptExperts): the smallest
+            // batch it takes, 0 = off; its counters go to npu_prompt_stats_file
+            int npuMin = getPropertyAsInt(params, "npu_prompt_experts", 0);
+            if (expertCacheMb > 0 && npuMin > 0) {
+                setenv("LLAMA_NPU_PROMPT_EXPERTS", std::to_string(npuMin).c_str(), 1);
+            } else {
+                unsetenv("LLAMA_NPU_PROMPT_EXPERTS");
+            }
+            std::string npuStats = getPropertyAsString(params, "npu_prompt_stats_file");
+            if (expertCacheMb > 0 && npuMin > 0 && !npuStats.empty()) {
+                setenv("LLAMA_NPU_PROMPT_STATS_FILE", npuStats.c_str(), 1);
+            } else {
+                unsetenv("LLAMA_NPU_PROMPT_STATS_FILE");
+            }
             std::string statsFile = getPropertyAsString(params, "expert_cache_stats_file");
             if (expertCacheMb > 0 && !statsFile.empty()) {
                 setenv("LLAMA_EXPERT_CACHE_STATS_FILE", statsFile.c_str(), 1);

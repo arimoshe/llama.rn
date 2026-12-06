@@ -1,0 +1,28 @@
+IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS experts of prompt batches on the Hexagon NPU: gather-tile repack and HVX
+decode (htp/hmx-iq-kernels.h) for the HMX matmul_id path, and ggml-cpu's MUL_MAT_ID offload that drives it.
+Named zz- to apply after the other patches of the same files.
+
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index 56404433..9e8fba81 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -152,6 +152,19 @@ extern "C" {
+     // cached slice; a model's are stale once it is freed.
+     GGML_BACKEND_API void ggml_cpu_expert_cache_clear(void);
+     GGML_BACKEND_API void ggml_cpu_expert_cache_stats(uint64_t * hits, uint64_t * misses, size_t * used, size_t * budget);
++
++    // MUL_MAT_ID handed to another backend for prompt batches (the Hexagon NPU's IQ experts): begin runs on one
++    // thread and says whether it takes this op, pack runs on every thread of the op (the CPU's threads prepare the
++    // weights), run on one thread multiplies and writes dst. A false from begin or run leaves the op to the CPU.
++    struct ggml_cpu_mmid_offload {
++        void * ctx;
++        int    min_tokens;   // batches of fewer tokens stay on the CPU
++        bool (*begin)(void * ctx, const struct ggml_tensor * dst);
++        void (*pack)(void * ctx, int ith, int nth);
++        bool (*run)(void * ctx);
++    };
++    // NULL turns it off; the struct is copied
++    GGML_BACKEND_API void ggml_cpu_set_mmid_offload(const struct ggml_cpu_mmid_offload * offload);
+     // A layer's router (ffn_gate_inp), ffn norm weights and selection bias,
+     // for guessing its experts from the layer before and reading them ahead
+     // (LLAMA_EXPERT_PREFETCH). `owner` is the model, whose routers are

@@ -1,6 +1,6 @@
 Expert cache cap: the app's own memory may grow to 45% of the phone's (RssAnon against MemTotal),
 not only to MemAvailable less a reserve, which on Android reads low while cached apps hold memory
-the system frees on demand. Named z- to apply after the other patches of this file.
+the system frees on demand. Named zz- to apply after the other patches of this file.
 
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
 index 161cad1b..a1203d8e 100644

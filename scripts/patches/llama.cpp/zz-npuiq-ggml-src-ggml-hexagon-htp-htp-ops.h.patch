@@ -1,0 +1,20 @@
+IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS experts of prompt batches on the Hexagon NPU: gather-tile repack and HVX
+decode (htp/hmx-iq-kernels.h) for the HMX matmul_id path, and ggml-cpu's MUL_MAT_ID offload that drives it.
+Named zz- to apply after the other patches of the same files.
+
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index a03c8550..2ea8941d 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -25,7 +25,11 @@ enum htp_data_type {
+     HTP_TYPE_Q4_K   = 12,
+     HTP_TYPE_Q5_K   = 13,
+     HTP_TYPE_Q6_K   = 14,
++    HTP_TYPE_IQ2_XXS = 16,
++    HTP_TYPE_IQ2_XS  = 17,
++    HTP_TYPE_IQ3_XXS = 18,
+     HTP_TYPE_IQ4_NL = 20,
++    HTP_TYPE_IQ2_S   = 22,
+     HTP_TYPE_I32    = 26,
+     HTP_TYPE_I64    = 27,
+     HTP_TYPE_MXFP4  = 39,

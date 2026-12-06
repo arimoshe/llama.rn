@@ -110,6 +110,13 @@ struct llama_rn_context {
     // Model state fields
     llama_model *model = nullptr;
     llama_model_ptr draft_model;
+    // IQ experts of prompt batches on the NPU (LLAMA_NPU_PROMPT_EXPERTS, ggml_cpu_set_mmid_offload): the Hexagon
+    // backend it runs on and the offload, released with the context
+    ggml_backend_t npu_offload_backend = nullptr;
+    void * npu_offload = nullptr;
+    void (*npu_offload_free)(void *) = nullptr;
+    void enableNpuPromptExperts();
+    void disableNpuPromptExperts();
     float loading_progress = 0;
     bool is_load_interrupted = false;
     common_params params;

@@ -103,6 +103,11 @@ struct htp_context {
 
     uint8_t *              vtcm_base;
     size_t                 vtcm_size;
+
+    // IQ weights (hmx-iq-kernels.h): the grid table and the per-thread gather buffers, in VTCM, for the op running
+    const uint8_t *        iq_grid;
+    uint32_t               iq_grid_len;
+    void *                 iq_gather;
     uint32_t               vtcm_rctx;
     atomic_bool            vtcm_valid;
     atomic_bool            vtcm_needs_release;

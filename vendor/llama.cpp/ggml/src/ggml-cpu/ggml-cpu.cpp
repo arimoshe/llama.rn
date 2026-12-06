@@ -673,6 +673,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_cpu_expert_cache_clear") == 0) {
         return (void *)ggml_cpu_expert_cache_clear;
     }
+    if (strcmp(name, "ggml_backend_cpu_set_mmid_offload") == 0) {
+        return (void *)ggml_cpu_set_mmid_offload;
+    }
     if (strcmp(name, "ggml_backend_cpu_expert_cache_stats") == 0) {
         return (void *)ggml_cpu_expert_cache_stats;
     }

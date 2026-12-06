@@ -1,0 +1,20 @@
+IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS experts of prompt batches on the Hexagon NPU: gather-tile repack and HVX
+decode (htp/hmx-iq-kernels.h) for the HMX matmul_id path, and ggml-cpu's MUL_MAT_ID offload that drives it.
+Named zz- to apply after the other patches of the same files.
+
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+index 814feef7..2171328b 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+@@ -103,6 +103,11 @@ struct htp_context {
+ 
+     uint8_t *              vtcm_base;
+     size_t                 vtcm_size;
++
++    // IQ weights (hmx-iq-kernels.h): the grid table and the per-thread gather buffers, in VTCM, for the op running
++    const uint8_t *        iq_grid;
++    uint32_t               iq_grid_len;
++    void *                 iq_gather;
+     uint32_t               vtcm_rctx;
+     atomic_bool            vtcm_valid;
+     atomic_bool            vtcm_needs_release;

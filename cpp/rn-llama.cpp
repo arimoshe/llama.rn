@@ -527,9 +527,69 @@ bool llama_rn_context::attachThreadpoolsIfAvailable() {
     return true;
 }
 
+// The MoE multiplies of prompt batches (ggml-cpu MUL_MAT_ID) on the Hexagon NPU when the experts are IQ2/IQ3
+// types streamed from storage: the CPU's threads pack each op's experts into the NPU's tiles, the NPU multiplies.
+// Writing stays on the CPU. Off unless LLAMA_NPU_PROMPT_EXPERTS is set (the app's "NPU for prompts").
+void llama_rn_context::enableNpuPromptExperts() {
+    disableNpuPromptExperts();
+    const char * env = getenv("LLAMA_NPU_PROMPT_EXPERTS");
+    if (!env || atoi(env) <= 0) {
+        return;
+    }
+    const int min_tokens = atoi(env) > 1 ? atoi(env) : 32;
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name("HTP0");
+    if (!dev) {
+        LOG_WARNING("npu prompt experts: no Hexagon device (HTP0) in this build or phone");
+        return;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto mk  = (void * (*)(ggml_backend_t, struct ggml_cpu_mmid_offload *, int))
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_mmid_offload_new");
+    auto fr  = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_mmid_offload_free");
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    auto set = cpu ? (void (*)(const struct ggml_cpu_mmid_offload *))
+        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu), "ggml_backend_cpu_set_mmid_offload") : nullptr;
+    if (!mk || !fr || !set) {
+        LOG_WARNING("npu prompt experts: this build has no MUL_MAT_ID offload");
+        return;
+    }
+    npu_offload_backend = ggml_backend_dev_init(dev, nullptr);
+    if (!npu_offload_backend) {
+        LOG_WARNING("npu prompt experts: could not open the Hexagon backend");
+        return;
+    }
+    struct ggml_cpu_mmid_offload off = {};
+    npu_offload = mk(npu_offload_backend, &off, min_tokens);
+    if (!npu_offload) {
+        ggml_backend_free(npu_offload_backend);
+        npu_offload_backend = nullptr;
+        return;
+    }
+    npu_offload_free = fr;
+    set(&off);
+    LOG_INFO("npu prompt experts: on (batches of %d tokens or more)", min_tokens);
+}
+
+void llama_rn_context::disableNpuPromptExperts() {
+    if (!npu_offload) {
+        return;
+    }
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    auto set = cpu ? (void (*)(const struct ggml_cpu_mmid_offload *))
+        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu), "ggml_backend_cpu_set_mmid_offload") : nullptr;
+    if (set) {
+        set(nullptr);
+    }
+    npu_offload_free(npu_offload);
+    npu_offload = nullptr;
+    ggml_backend_free(npu_offload_backend);
+    npu_offload_backend = nullptr;
+}
+
 llama_rn_context::~llama_rn_context() {
     // Disable parallel mode first (cleans up slot_manager)
     disableParallelMode();
+    disableNpuPromptExperts();
 
     removeLoraAdapters();
     cleanupThreadpools();
@@ -644,6 +704,8 @@ bool llama_rn_context::loadModel(common_params &params_)
     for (auto &la : lora) {
         populate_lora_metadata(la);
     }
+
+    enableNpuPromptExperts();
 
     // Log the actual n_seq_max that was set
     uint32_t n_seq_max = llama_n_seq_max(ctx);

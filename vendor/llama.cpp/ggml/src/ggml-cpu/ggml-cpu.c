@@ -2626,6 +2626,17 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
     return ptr;
 }
 
+static struct ggml_cpu_mmid_offload g_mmid_offload;
+static volatile bool g_mmid_offload_go;
+
+void ggml_cpu_set_mmid_offload(const struct ggml_cpu_mmid_offload * offload) {
+    if (offload) {
+        g_mmid_offload = *offload;
+    } else {
+        memset(&g_mmid_offload, 0, sizeof(g_mmid_offload));
+    }
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -2638,6 +2649,25 @@ static void ggml_compute_forward_mul_mat_id(
 
     const int ith = params->ith;
     const int nth = params->nth;
+
+    // a prompt batch: another backend may take it (ggml_cpu_set_mmid_offload), this op's threads packing its weights
+    if (g_mmid_offload.begin && ids->ne[1] >= g_mmid_offload.min_tokens) {
+        if (ith == 0) {
+            g_mmid_offload_go = g_mmid_offload.begin(g_mmid_offload.ctx, dst);
+        }
+        ggml_barrier(params->threadpool);
+        if (g_mmid_offload_go) {
+            g_mmid_offload.pack(g_mmid_offload.ctx, ith, nth);
+            ggml_barrier(params->threadpool);
+            if (ith == 0) {
+                g_mmid_offload_go = g_mmid_offload.run(g_mmid_offload.ctx);
+            }
+            ggml_barrier(params->threadpool);
+            if (g_mmid_offload_go) {
+                return;
+            }
+        }
+    }
 
     const enum ggml_type type = src0->type;
 

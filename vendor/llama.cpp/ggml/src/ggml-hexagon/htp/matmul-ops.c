@@ -240,6 +240,7 @@ static const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
 #include "hvx-mm-kernels-tiled.h"
 #include "hvx-mm-kernels-float.h"
 #include "hmx-mm-kernels-tiled.h"
+#include "hmx-iq-kernels.h"
 
 // Specialized repacked matmul macros
 #define MATMUL_2D_REPACKED_IMPL(SUFFIX, TILE_SIZE, DOT_2X2, DOT_2X1)                                                                       \
@@ -3561,8 +3562,16 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
         case HTP_TYPE_Q6_K:   dequant_worker_fn = dequantize_tiled_worker_loop_q6_k; break;
         case HTP_TYPE_F16:    dequant_worker_fn = convert_f16_worker_loop; break;
         case HTP_TYPE_F32:    dequant_worker_fn = quantize_f32_worker_loop; break;
+        case HTP_TYPE_IQ2_XXS:
+        case HTP_TYPE_IQ2_XS:
+        case HTP_TYPE_IQ2_S:
+        case HTP_TYPE_IQ3_XXS: dequant_worker_fn = dequantize_tiled_worker_loop_iq; break;
         default:
             return -1;
+    }
+    const bool is_iq = htp_mm_is_iq_type(weight_type);
+    if (is_iq && n_threads > HTP_MM_IQ_MAX_THREADS) {
+        n_threads = HTP_MM_IQ_MAX_THREADS;
     }
 
     const int n_k_tiles = k / HTP_MM_HMX_TILE_N_COLS;
@@ -3571,7 +3580,8 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
     const bool is_quant   = (weight_type != HTP_TYPE_F16 && weight_type != HTP_TYPE_F32);
 
     const size_t vec_dot_size = k * sizeof(__fp16);
-    const size_t vtcm_budget  = ctx->vtcm_size;
+    // IQ weights keep their grid table and gather buffers in VTCM too (the host sizes with the same budget)
+    const size_t vtcm_budget  = ctx->vtcm_size - (is_iq ? HTP_MM_IQ_VTCM_OVERHEAD : 0);
     size_t vtcm_used = 0;
 
     int tile_size = htp_mm_get_weight_tile_size(weight_type);
@@ -3610,10 +3620,19 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
     __fp16  *vtcm_output   = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, output_area_size);
     void    *vtcm_scratch0 = vtcm_seq_alloc(&vtcm_ptr, scratch0_size);
     __fp16  *vtcm_scales   = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 256);
+    if (is_iq) {
+        uint32_t grid_len = 0;
+        const uint8_t * grid = hmx_iq_grid(weight_type, &grid_len);
+        uint8_t * vtcm_grid = (uint8_t *) vtcm_seq_alloc(&vtcm_ptr, 8192);
+        ctx->iq_gather   = vtcm_seq_alloc(&vtcm_ptr, HTP_MM_IQ_MAX_THREADS * 1024);
+        memcpy(vtcm_grid, grid, grid_len);
+        ctx->iq_grid     = vtcm_grid;
+        ctx->iq_grid_len = grid_len;
+    }
 
     vtcm_used = vtcm_ptr - (uint8_t *) ctx->vtcm_base;
-    if (vtcm_used > vtcm_budget) {
-        FARF(ERROR, "hmx-mm-id-2d: VTCM overflow: used %zu budget %zu", vtcm_used, vtcm_budget);
+    if (vtcm_used > ctx->vtcm_size) {
+        FARF(ERROR, "hmx-mm-id-2d: VTCM overflow: used %zu budget %zu", vtcm_used, ctx->vtcm_size);
         return -1;
     }
 
