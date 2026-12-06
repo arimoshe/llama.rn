@@ -1,4 +1,8 @@
 #include "rn-completion.h"
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cstdio>
 #include "rn-llama.h"
 #include "rn-tts.h"
 #include "rn-mtmd.hpp"
@@ -142,6 +146,7 @@ void llama_rn_context_completion::probeStateCache() {
 
     // Pull the host-configured bounds (set at model init) into effect.
     state_cache_budget_bytes = parent_ctx->state_cache_budget_bytes;
+    state_cache_dir = parent_ctx->state_cache_dir;
     // 0 = no count cap (budget-bound only); <0/unset keeps the default.
     if (parent_ctx->state_cache_max_checkpoints > 0) {
         state_cache_max_checkpoints = (size_t) parent_ctx->state_cache_max_checkpoints;
@@ -162,8 +167,32 @@ void llama_rn_context_completion::probeStateCache() {
     state_cache_enabled =
         llama_model_is_recurrent(model) ||
         llama_model_is_hybrid(model);
+    if (state_cache_enabled && stateCacheOnDisk()) {
+        // Start empty: files left by an earlier load have no token index.
+        mkdir(state_cache_dir.c_str(), 0700);
+        if (DIR *d = opendir(state_cache_dir.c_str())) {
+            while (struct dirent *e = readdir(d)) {
+                const std::string name = e->d_name;
+                if (name.rfind("ckpt-", 0) == 0) {
+                    unlink((state_cache_dir + "/" + name).c_str());
+                }
+            }
+            closedir(d);
+        } else {
+            LOG_WARNING("state cache dir %s unusable, keeping snapshots in RAM", state_cache_dir.c_str());
+            state_cache_dir.clear();
+        }
+    }
     if (state_cache_enabled) {
-        LOG_INFO("prompt state cache enabled (recurrent/hybrid model)");
+        LOG_INFO("prompt state cache enabled (recurrent/hybrid model)%s%s",
+            stateCacheOnDisk() ? ", full snapshots in " : "",
+            stateCacheOnDisk() ? state_cache_dir.c_str() : "");
+    }
+}
+
+static void rn_drop_checkpoint_file(const rn_state_checkpoint &c) {
+    if (!c.file.empty()) {
+        unlink(c.file.c_str());
     }
 }
 
@@ -186,13 +215,23 @@ void llama_rn_context_completion::evictStateCheckpoints() {
            (state_checkpoints.size() > state_cache_max_checkpoints ||
             total_bytes() > state_cache_budget_bytes)) {
         const size_t keep = smallest_pos();
-        // Evict the oldest snapshot that is not the pinned stable-prefix one.
-        size_t victim = (keep == 0 && state_checkpoints.size() > 1) ? 1 : 0;
+        // Evict the least recently used snapshot that is not the pinned
+        // stable-prefix one. (Capture order and use order differ once
+        // several prompts take turns: a narrator snapshot must outlive the
+        // recorder calls between two narrator turns.)
+        size_t victim = keep == 0 ? 1 : 0;
+        for (size_t i = 0; i < state_checkpoints.size(); i++) {
+            if (i != keep && state_checkpoints[i].last_used < state_checkpoints[victim].last_used) {
+                victim = i;
+            }
+        }
+        rn_drop_checkpoint_file(state_checkpoints[victim]);
         state_checkpoints.erase(state_checkpoints.begin() + victim);
     }
 }
 
 void llama_rn_context_completion::clearStateCheckpoints() {
+    for (const auto &c : state_checkpoints) rn_drop_checkpoint_file(c);
     state_checkpoints.clear();
     // Boundary positions index into the current prompt; invalidated together.
     boundary_ckpts.clear();
@@ -202,7 +241,11 @@ void llama_rn_context_completion::clearStateCheckpoints() {
 void llama_rn_context_completion::eraseStateCheckpointAt(size_t n_tokens) {
     state_checkpoints.erase(
         std::remove_if(state_checkpoints.begin(), state_checkpoints.end(),
-            [&](const rn_state_checkpoint &c) { return c.n_tokens() == n_tokens; }),
+            [&](const rn_state_checkpoint &c) {
+                if (c.n_tokens() != n_tokens) return false;
+                rn_drop_checkpoint_file(c);
+                return true;
+            }),
         state_checkpoints.end());
 }
 
@@ -210,7 +253,11 @@ void llama_rn_context_completion::eraseStateCheckpointsAfter(size_t n_tokens) {
     const size_t old_size = state_checkpoints.size();
     state_checkpoints.erase(
         std::remove_if(state_checkpoints.begin(), state_checkpoints.end(),
-            [&](const rn_state_checkpoint &c) { return c.n_tokens() > n_tokens; }),
+            [&](const rn_state_checkpoint &c) {
+                if (c.n_tokens() <= n_tokens) return false;
+                rn_drop_checkpoint_file(c);
+                return true;
+            }),
         state_checkpoints.end());
     if (state_checkpoints.size() != old_size) {
         LOG_VERBOSE("invalidated %zu state checkpoint(s) after position %zu",
@@ -235,15 +282,17 @@ void llama_rn_context_completion::captureStateCheckpoint(
         return;
     }
     // Already hold this exact snapshot (e.g. just restored): skip the readback.
-    for (const auto &c : state_checkpoints) {
+    for (auto &c : state_checkpoints) {
         if (c.n_tokens() == n &&
             std::equal(c.tokens.begin(), c.tokens.end(), seq.begin())) {
+            c.last_used = ++state_ckpt_clock;
             return;
         }
     }
 
+    const llama_state_seq_flags flags = stateCacheOnDisk() ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
     const size_t size = llama_state_seq_get_size_ext(
-        parent_ctx->ctx, /*seq_id*/ 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        parent_ctx->ctx, /*seq_id*/ 0, flags);
     if (size == 0) {
         return;
     }
@@ -278,8 +327,7 @@ void llama_rn_context_completion::captureStateCheckpoint(
         return;
     }
     const size_t written = llama_state_seq_get_data_ext(
-        parent_ctx->ctx, ckpt.data.data(), size, /*seq_id*/ 0,
-        LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        parent_ctx->ctx, ckpt.data.data(), size, /*seq_id*/ 0, flags);
     if (written == 0) {
         // Can fail under memory pressure; the old snapshot at this boundary
         // is still valid and must survive a failed re-capture.
@@ -287,6 +335,25 @@ void llama_rn_context_completion::captureStateCheckpoint(
         return;
     }
     ckpt.data.resize(written);
+    if (stateCacheOnDisk()) {
+        const std::string path = state_cache_dir + "/ckpt-" + std::to_string(++state_ckpt_file_seq) + ".bin";
+        FILE *f = fopen(path.c_str(), "wb");
+        const bool ok = f != nullptr && fwrite(ckpt.data.data(), 1, written, f) == written;
+        if (f != nullptr && fclose(f) != 0) {
+            unlink(path.c_str());
+            LOG_WARNING("state checkpoint write failed (n_tokens=%zu, %.1f MiB)", n, written / (1024.0 * 1024.0));
+            return;
+        }
+        if (!ok) {
+            unlink(path.c_str());
+            LOG_WARNING("state checkpoint write failed (n_tokens=%zu, %.1f MiB)", n, written / (1024.0 * 1024.0));
+            return;
+        }
+        ckpt.file = path;
+        ckpt.file_bytes = written;
+        std::vector<uint8_t>().swap(ckpt.data);
+    }
+    ckpt.last_used = ++state_ckpt_clock;
 
     // Replace any snapshot at this boundary only after a successful capture
     // (a stale same-length one would shadow the current tokens).
@@ -347,15 +414,91 @@ bool llama_rn_context_completion::restoreStateCheckpoint(size_t index) {
     if (index >= state_checkpoints.size() || parent_ctx->ctx == nullptr) {
         return false;
     }
-    const auto &c = state_checkpoints[index];
-    const size_t read = llama_state_seq_set_data_ext(
-        parent_ctx->ctx, c.data.data(), c.data.size(), /*dest_seq_id*/ 0,
-        LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-    if (read == 0) {
-        LOG_WARNING("state checkpoint restore failed (n_tokens=%zu)", c.n_tokens());
+    auto &c = state_checkpoints[index];
+    if (c.file.empty()) {
+        const size_t read = llama_state_seq_set_data_ext(
+            parent_ctx->ctx, c.data.data(), c.data.size(), /*dest_seq_id*/ 0,
+            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (read == 0) {
+            LOG_WARNING("state checkpoint restore failed (n_tokens=%zu)", c.n_tokens());
+            return false;
+        }
+        c.last_used = ++state_ckpt_clock;
+        return true;
+    }
+    // Full state from storage: it replaces the whole sequence, so the live
+    // cells go first (a restore lays its cells into free ones). On failure
+    // the memory is left empty and the caller reads the prompt from scratch.
+    std::vector<uint8_t> buf;
+    try {
+        buf.resize(c.file_bytes);
+    } catch (const std::bad_alloc &) {
+        LOG_WARNING("state checkpoint restore: no memory for %.1f MiB", c.file_bytes / (1024.0 * 1024.0));
         return false;
     }
+    FILE *f = fopen(c.file.c_str(), "rb");
+    const bool ok = f != nullptr && fread(buf.data(), 1, buf.size(), f) == buf.size();
+    if (f != nullptr) fclose(f);
+    if (!ok) {
+        LOG_WARNING("state checkpoint restore: cannot read %s", c.file.c_str());
+        return false;
+    }
+    llama_memory_clear(llama_get_memory(parent_ctx->ctx), false);
+    const size_t read = llama_state_seq_set_data_ext(
+        parent_ctx->ctx, buf.data(), buf.size(), /*dest_seq_id*/ 0, 0);
+    if (read == 0) {
+        LOG_WARNING("state checkpoint restore failed (n_tokens=%zu)", c.n_tokens());
+        llama_memory_clear(llama_get_memory(parent_ctx->ctx), false);
+        return false;
+    }
+    c.last_used = ++state_ckpt_clock;
     return true;
+}
+
+std::vector<llama_pos> llama_rn_context_completion::snapshotMarkerPositions(
+        const std::vector<llama_token> &tokens) const {
+    std::vector<llama_pos> out;
+    if (snapshot_prefixes.empty() || parent_ctx->ctx == nullptr) {
+        return out;
+    }
+    const std::string &prompt = parent_ctx->params.prompt;
+    std::vector<size_t> offs;
+    for (const auto &p : snapshot_prefixes) {
+        if (p.empty()) continue;
+        const size_t at = prompt.find(p);
+        if (at == std::string::npos) {
+            LOG_VERBOSE("snapshot prefix (%zu bytes) not found in the prompt", p.size());
+            continue;
+        }
+        offs.push_back(at + p.size());
+    }
+    std::sort(offs.begin(), offs.end());
+    // Walk the token pieces along the prompt text. A token that reaches past
+    // an offset ends the run of tokens lying wholly before it; two more are
+    // left out, since the tokens at the edge of a block can merge differently
+    // when other text follows it. (Restore compares tokens anyway; this only
+    // keeps the snapshot usable.) Stops where the pieces stop matching the text.
+    const auto vocab = llama_model_get_vocab(parent_ctx->model);
+    size_t pos = 0;
+    size_t oi = 0;
+    for (size_t i = 0; i < tokens.size() && oi < offs.size(); i++) {
+        if (i == 0 && llama_vocab_get_add_bos(vocab) && tokens[0] == llama_vocab_bos(vocab)) {
+            continue;
+        }
+        const std::string piece = common_token_to_piece(parent_ctx->ctx, tokens[i], true);
+        if (prompt.compare(pos, piece.size(), piece) != 0) {
+            break;
+        }
+        const size_t end = pos + piece.size();
+        while (oi < offs.size() && end > offs[oi]) {
+            if (i > 2 && (out.empty() || out.back() != (llama_pos) (i - 2))) {
+                out.push_back((llama_pos) (i - 2));
+            }
+            oi++;
+        }
+        pos = end;
+    }
+    return out;
 }
 
 void llama_rn_context_completion::truncatePrompt(std::vector<llama_token> &prompt_tokens) {
@@ -512,7 +655,30 @@ void llama_rn_context_completion::loadPrompt(const std::vector<std::string> &med
         if (mtp_draft_mem_shared) {
             llama_memory_clear(kv, false);  // drop the polluted shared window
         }
-        bool cache_remove_success = llama_memory_seq_rm(kv, 0, n_past, -1);
+        // Full snapshots on storage hold the attention cells as well, so one
+        // that prefixes this prompt further than the live cache does is
+        // restored outright: the prompt that ran in between (another call
+        // type) no longer costs this one its prefix. Not with an MTP draft,
+        // whose own cache would not follow.
+        bool jumped = false;
+        if (state_cache_enabled && stateCacheOnDisk() && state_cache_capture_allowed &&
+            !is_enc_dec && !mtp_draft_mem_shared && !shouldUseMTP() && num_prompt_tokens > 1) {
+            const int idx = findStateCheckpoint(text_tokens, num_prompt_tokens - 1);
+            if (idx >= 0 && (llama_pos) state_checkpoints[idx].n_tokens() > n_past) {
+                const llama_pos k = (llama_pos) state_checkpoints[idx].n_tokens();
+                if (restoreStateCheckpoint((size_t) idx)) {
+                    LOG_INFO("restored stored state: reusing %d/%zu prompt tokens (live cache shared %d)",
+                        k, num_prompt_tokens, n_past);
+                    n_past = k;
+                } else {
+                    // The live cells may be gone: read the prompt from scratch.
+                    llama_memory_clear(kv, false);
+                    n_past = 0;
+                }
+                jumped = true;
+            }
+        }
+        bool cache_remove_success = jumped || llama_memory_seq_rm(kv, 0, n_past, -1);
 
         // Recurrent/hybrid/SWA: seq_rm fails beyond the rollback window; restore
         // the longest matching snapshot and reprocess only the diverged tail.
@@ -523,7 +689,12 @@ void llama_rn_context_completion::loadPrompt(const std::vector<std::string> &med
             } else {
                 LOG_WARNING("no usable state checkpoint (recurrent/hybrid/SWA model), doing full cache clear");
                 llama_memory_clear(kv, false);
-                clearStateCheckpoints();
+                // In-RAM snapshots lean on the live attention cells just
+                // dropped; stored ones are whole states and stay valid (the
+                // prompt that ran in between is the case they exist for).
+                if (!stateCacheOnDisk()) {
+                    clearStateCheckpoints();
+                }
                 n_past = 0;
             }
         }
@@ -562,6 +733,24 @@ void llama_rn_context_completion::loadPrompt(const std::vector<std::string> &med
                 boundary_ckpts.push_back((llama_pos) n_common);
             }
         }
+        // The caller's block ends (snapshot_prefixes): snapshot there on warm
+        // ingests too, since that is where the next prompt of this kind will
+        // part from this one.
+        if (state_cache_enabled && state_cache_capture_allowed && !truncated) {
+            bool added = false;
+            for (const llama_pos p : snapshotMarkerPositions(text_tokens)) {
+                if (p > n_past && p < (llama_pos) num_prompt_tokens) {
+                    boundary_ckpts.push_back(p);
+                    added = true;
+                }
+            }
+            if (added) {
+                std::sort(boundary_ckpts.begin(), boundary_ckpts.end());
+                boundary_ckpts.erase(std::unique(boundary_ckpts.begin(), boundary_ckpts.end()),
+                                     boundary_ckpts.end());
+            }
+        }
+        snapshot_prefixes.clear();
         // Eviction only keeps {first} + the newest few; don't serialize (or split
         // prefill batches for) boundaries that can't survive this ingest.
         if (boundary_ckpts.size() > state_cache_max_checkpoints) {

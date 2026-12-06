@@ -661,6 +661,8 @@ namespace rnllama_jsi {
                     getPropertyAsInt(params, "state_cache_budget_mb", 160);
                 int stateCacheMaxCheckpoints =
                     getPropertyAsInt(params, "state_cache_max_checkpoints", 8);
+                std::string stateCacheDir =
+                    stripFileScheme(getPropertyAsString(params, "state_cache_dir"));
 
                 return createPromiseTask(runtime, callInvoker, [
                     contextId,
@@ -671,7 +673,8 @@ namespace rnllama_jsi {
                     useProgressCallback,
                     progressData,
                     stateCacheBudgetMb,
-                    stateCacheMaxCheckpoints
+                    stateCacheMaxCheckpoints,
+                    stateCacheDir
                 ]() mutable -> PromiseResultGenerator {
                     if (isContextLimitReached()) {
                         throw std::runtime_error("Context limit reached");
@@ -737,6 +740,7 @@ namespace rnllama_jsi {
                         ctx->state_cache_budget_bytes =
                             stateCacheBudgetMb > 0 ? (size_t) stateCacheBudgetMb * 1024 * 1024 : 0;
                         ctx->state_cache_max_checkpoints = stateCacheMaxCheckpoints;
+                        ctx->state_cache_dir = stateCacheDir;
                     }
                     // What llama.cpp said while loading, so a failed load can
                     // say why instead of only "Failed to load model".
@@ -1154,6 +1158,12 @@ namespace rnllama_jsi {
                 ctx->completion->rewind();
 
                 parseCompletionParams(params, ctx);
+                ctx->completion->snapshot_prefixes.clear();
+                if (auto it = params.find("state_snapshot_prefixes"); it != params.end() && it->is_array()) {
+                    for (const auto &p : *it) {
+                        if (p.is_string()) ctx->completion->snapshot_prefixes.push_back(p.get<std::string>());
+                    }
+                }
 
                 std::vector<std::string> mediaPaths;
                 // media_paths: string | string[]

@@ -271,6 +271,15 @@ export type NativeContextParams = {
    */
   state_cache_max_checkpoints?: number
 
+  /**
+   * Directory for the prompt state cache. When set, snapshots are the whole
+   * sequence state (attention cells included) kept as files here, the budget
+   * counts storage instead of RAM, and a stored snapshot that prefixes a new
+   * prompt is restored even when another prompt ran in between. The
+   * directory's ckpt-* files are deleted at load.
+   */
+  state_cache_dir?: string
+
   // Embedding params
   embedding?: boolean
   embd_normalize?: number
@@ -513,6 +522,14 @@ export type NativeParallelCompletionParams = NativeCompletionParams & {
    * Example: `'/path/to/prompt_state.bin'` or `'file:///path/to/prompt_state.bin'`
    */
   save_prompt_state_path?: string
+  /**
+   * Texts the formatted prompt starts with, each ending where a later prompt
+   * is likely to part from this one (the end of a stable block, e.g. a
+   * prefix of the system message). With the prompt state cache on (hybrid or
+   * recurrent models), a snapshot is laid just before each, on warm prompts
+   * too. Entries not found in the prompt are ignored.
+   */
+  state_snapshot_prefixes?: string[]
 
   /**
    * Number of tokens to load when loading state.

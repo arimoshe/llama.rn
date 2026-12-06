@@ -141,6 +141,9 @@ struct llama_rn_context {
     // no-op on pure-attention models.
     size_t state_cache_budget_bytes = (size_t) 160 * 1024 * 1024; // 0 = disabled
     int32_t state_cache_max_checkpoints = 8;
+    // Non-empty: keep full snapshots as files in this directory (the budget
+    // then counts storage). See rn-completion.h state_cache_dir.
+    std::string state_cache_dir;
 
     // Completion context (DEPRECATED: Use slot_manager for parallel decoding)
     llama_rn_context_completion *completion = nullptr;

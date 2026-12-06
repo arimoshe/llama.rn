@@ -23,17 +23,25 @@ static inline void llama_batch_clear(llama_batch *batch) {
 // Forward declarations
 struct llama_rn_context;
 
-// A snapshot of the non-rollbackable memory state (recurrent/SWA cells,
-// PARTIAL_ONLY) at a token boundary.
+// A snapshot of the memory state at a token boundary. In RAM it holds the
+// non-rollbackable part only (recurrent/SWA cells, PARTIAL_ONLY) and leans on
+// the live attention cache for the rest. With a state_cache_dir it is the
+// whole sequence state (attention cells too), kept in a file, so it can be
+// restored whatever the live cache holds now.
 struct rn_state_checkpoint {
     // Exact token sequence the snapshot represents (memory positions [0, n)).
     std::vector<llama_token> tokens;
-    // PARTIAL_ONLY per-sequence state blob for seq_id 0.
+    // In-RAM snapshot: the PARTIAL_ONLY per-sequence state blob for seq_id 0.
     std::vector<uint8_t> data;
+    // On-storage snapshot: the file holding the full state blob, and its size.
+    std::string file;
+    size_t file_bytes = 0;
+    // Recency, for least-recently-used eviction (set on capture and restore).
+    uint64_t last_used = 0;
 
     size_t n_tokens() const { return tokens.size(); }
     size_t size_bytes() const {
-        return data.size() + tokens.size() * sizeof(llama_token);
+        return data.size() + file_bytes + tokens.size() * sizeof(llama_token);
     }
 };
 
@@ -122,6 +130,17 @@ struct llama_rn_context_completion {
     // per model, fixed in the token count).
     size_t state_cache_max_checkpoints = 8;
     size_t state_cache_budget_bytes = (size_t) 160 * 1024 * 1024;
+    // Non-empty: snapshots are full sequence states kept as files here, the
+    // budget counts storage instead of RAM, and a snapshot is restored even
+    // when another prompt ran since (see loadPrompt). Copied at probe time.
+    std::string state_cache_dir;
+    uint64_t state_ckpt_clock = 0;     // recency counter for last_used
+    uint64_t state_ckpt_file_seq = 0;  // file name counter
+    // Per completion, from JS (state_snapshot_prefixes): texts the prompt
+    // starts with up to a point where a later prompt is likely to diverge
+    // (the end of a stable block). A snapshot is laid just before each.
+    std::vector<std::string> snapshot_prefixes;
+    bool stateCacheOnDisk() const { return !state_cache_dir.empty(); }
     // Minimum spacing between message-boundary restore points on a COLD ingest:
     // a boundary less than this far past the previous one saves less reprocess
     // than a full-state snapshot costs (see computeMessageBoundaries).
@@ -201,6 +220,9 @@ struct llama_rn_context_completion {
     // Drop snapshots whose state includes tokens after this position. A
     // checkpoint exactly at n_tokens represents [0, n_tokens) and stays valid.
     void eraseStateCheckpointsAfter(size_t n_tokens);
+    // Token positions just before the end of each snapshot_prefixes entry in
+    // the prompt (ascending; entries not found are skipped).
+    std::vector<llama_pos> snapshotMarkerPositions(const std::vector<llama_token> &tokens) const;
     void truncatePrompt(std::vector<llama_token> &prompt_tokens);
     void loadPrompt(const std::vector<std::string> &media_paths, bool allow_state_cache = true);
     // Ascending message-boundary positions: the first content token after each
