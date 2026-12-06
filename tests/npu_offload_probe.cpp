@@ -1,0 +1,268 @@
+// The NPU MUL_MAT_ID offload's host side on the PC, with the NPU itself stood in for.
+//
+// The phone's offload (ggml-hexagon.cpp) decides per MUL_MAT_ID whether to take it, copies the expert ids,
+// packs the experts into gather tiles and has the NPU's matrix unit (HMX) multiply them. Everything up to the
+// NPU is the shared code in ggml-hexagon/mmid-host.h; this probe registers an offload built on that code with
+// ggml-cpu's hook and does the multiply on the CPU the way HMX does it: weights decoded from the tiles to fp16
+// (the DSP's decode, checked against the simulator), activations rounded to fp16, sums in fp32.
+//
+// It runs a prompt through a real model with plain CPU and again through the offload, and reports:
+//   taken/declined   how many expert multiplies the offload took, and why it declined the rest
+//   tiles            the packed tiles decoded back against ggml's own dequantization (one expert per op)
+//   logits           the prompt's last logits, offload vs CPU (top token, largest difference)
+//   text             a short greedy continuation either way (generation is one token at a time, so CPU)
+//
+// Usage: ./npu_offload_probe <model.gguf>   (threads: RNLLAMA_THREADS, default 4)
+
+#include "llama.h"
+#include "ggml.h"
+#include "ggml-cpu.h"
+
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "ggml-common.h"
+#include "ggml-impl.h"
+#include "ggml-hexagon/mmid-host.h"
+#include "ggml-hexagon/htp/iq-grids.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+float f16r(float x) { return GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(x)); }
+
+// The DSP's decode of one tile (htp/hmx-iq-kernels.h): row r, k -> grid byte * sign * row scale, as fp16.
+void decode_tile(enum ggml_type type, const uint8_t * tile, float out[32][32]) {
+    const bool iq3 = type == GGML_TYPE_IQ3_XXS;
+    const uint32_t gb = iq3 ? 512 : 256, entry = iq3 ? 4 : 8;
+    const uint8_t * grid = type == GGML_TYPE_IQ2_XXS ? (const uint8_t *) htp_iq2xxs_grid
+                         : type == GGML_TYPE_IQ2_XS  ? (const uint8_t *) htp_iq2xs_grid
+                         : type == GGML_TYPE_IQ2_S   ? (const uint8_t *) htp_iq2s_grid
+                                                     : (const uint8_t *) htp_iq3xxs_grid;
+    const uint16_t * go = (const uint16_t *) tile;
+    const uint8_t  * sg = tile + gb;
+    const ggml_half * sa = (const ggml_half *) (tile + gb + 128), * sb = sa + 32;
+    for (int r = 0; r < 32; r++) {
+        for (int k = 0; k < 32; k++) {
+            const float mag = grid[go[(k / entry) * 32 + r] + k % entry];
+            const bool neg = (sg[(k / 8) * 32 + r] >> (k % 8)) & 1;
+            const float sc = GGML_FP16_TO_FP32(k < 16 ? sa[r] : sb[r]);
+            out[r][k] = f16r(neg ? -mag * sc : mag * sc);
+        }
+    }
+}
+
+struct Mock {
+    // what the offload saw
+    std::atomic<long> taken{0}, declined{0}, tiles_checked{0}, tiles_bad{0};
+    std::map<std::string, long> reasons;
+    double worst_tile_err = 0;  // relative to the row block's largest weight
+    int n_threads = 4;
+
+    // the op in flight (begin -> pack -> run)
+    const ggml_tensor * dst = nullptr;
+    std::vector<int32_t> ids;
+    std::vector<uint8_t> used;
+    std::vector<int32_t> units;
+    std::vector<uint8_t> w;   // packed tiles, one matrix per expert
+    size_t matrix_size = 0;
+    int n_col_tiles = 0;
+};
+
+bool mock_begin(void * vctx, const ggml_tensor * dst) {
+    auto * m = (Mock *) vctx;
+    if (const char * why = hex_mmid_reject_reason(dst)) {
+        m->declined++;
+        m->reasons[why]++;
+        return false;
+    }
+    const ggml_tensor * src0 = dst->src[0], * ids = dst->src[2];
+    m->dst = dst;
+    m->ids.resize((size_t) (ids->ne[0] * ids->ne[1]));
+    hex_mmid_copy_ids(ids, m->ids.data());
+    hex_mmid_used_experts(m->ids.data(), (int64_t) m->ids.size(), (int) src0->ne[2], m->used);
+    m->n_col_tiles = (int) ((src0->ne[1] + 31) / 32);
+    m->matrix_size = (size_t) m->n_col_tiles * (size_t) (src0->ne[0] / 32) * hex_iq_tile_size(src0->type);
+    m->w.resize(m->matrix_size * (size_t) src0->ne[2]);
+    m->units.clear();
+    for (int e = 0; e < (int) src0->ne[2]; e++) {
+        if (!m->used[e]) continue;
+        for (int ct = 0; ct < m->n_col_tiles; ct++) m->units.push_back(e * m->n_col_tiles + ct);
+    }
+    m->taken++;
+    return true;
+}
+
+void mock_pack(void * vctx, int ith, int nth) {
+    auto * m = (Mock *) vctx;
+    const ggml_tensor * src0 = m->dst->src[0];
+    for (size_t u = (size_t) ith; u < m->units.size(); u += (size_t) nth) {
+        const int e = m->units[u] / m->n_col_tiles, ct = m->units[u] % m->n_col_tiles;
+        repack_iq_col_tile(src0->type, m->w.data() + (size_t) e * m->matrix_size,
+                           (const uint8_t *) src0->data + (size_t) e * src0->nb[2], src0->ne[0], src0->ne[1], ct);
+    }
+}
+
+// The expert's weights as HMX sees them: [ne1][ne0], fp16 values.
+void decode_expert(const Mock & m, enum ggml_type type, int e, int64_t ne0, int64_t ne1, std::vector<float> & W) {
+    const int n_k_tiles = (int) (ne0 / 32);
+    const size_t ts = hex_iq_tile_size(type);
+    W.assign((size_t) (ne0 * ne1), 0.0f);
+    float t[32][32];
+    for (int ct = 0; ct < m.n_col_tiles; ct++) {
+        for (int kt = 0; kt < n_k_tiles; kt++) {
+            decode_tile(type, m.w.data() + (size_t) e * m.matrix_size + ((size_t) ct * n_k_tiles + kt) * ts, t);
+            for (int r = 0; r < 32; r++) {
+                const int64_t row = (int64_t) ct * 32 + r;
+                if (row >= ne1) continue;
+                for (int k = 0; k < 32; k++) W[(size_t) (row * ne0 + kt * 32 + k)] = t[r][k];
+            }
+        }
+    }
+}
+
+bool mock_run(void * vctx) {
+    auto * m = (Mock *) vctx;
+    const ggml_tensor * dst = m->dst, * src0 = dst->src[0], * src1 = dst->src[1], * ids = dst->src[2];
+    const int64_t ne0 = src0->ne[0], ne1 = src0->ne[1], n_as = src0->ne[2];
+    const int64_t n_used = ids->ne[0], n_tok = ids->ne[1];
+
+    // tiles vs ggml's own dequantization, for the first expert this op uses
+    int e0 = -1;
+    for (int e = 0; e < n_as && e0 < 0; e++) if (m->used[e]) e0 = e;
+    std::vector<float> W;
+    if (e0 >= 0) {
+        decode_expert(*m, src0->type, e0, ne0, ne1, W);
+        const auto * tt = ggml_get_type_traits(src0->type);
+        std::vector<float> ref((size_t) ne0);
+        for (int64_t r = 0; r < ne1; r++) {
+            tt->to_float((const char *) src0->data + e0 * src0->nb[2] + r * src0->nb[1], ref.data(), ne0);
+            for (int64_t b = 0; b < ne0; b += 32) {
+                float amax = 0, err = 0;
+                for (int k = 0; k < 32; k++) {
+                    amax = std::max(amax, std::fabs(ref[b + k]));
+                    err  = std::max(err, std::fabs(ref[b + k] - W[(size_t) (r * ne0 + b + k)]));
+                }
+                const double rel = amax > 0 ? err / amax : err;
+                m->tiles_checked++;
+                if (rel > 2e-3) m->tiles_bad++;
+                m->worst_tile_err = std::max(m->worst_tile_err, rel);
+            }
+        }
+    }
+
+    // the multiply, as HMX does it: fp16 weights x fp16 activations, fp32 sums
+    std::vector<std::vector<float>> Ws((size_t) n_as);
+    for (int e = 0; e < n_as; e++) if (m->used[e]) decode_expert(*m, src0->type, e, ne0, ne1, Ws[e]);
+    auto work = [&](int ith) {
+        std::vector<float> a((size_t) ne0);
+        for (int64_t t = ith; t < n_tok; t += m->n_threads) {
+            for (int64_t j = 0; j < n_used; j++) {
+                const int e = m->ids[(size_t) (t * n_used + j)];
+                const float * x = (const float *) ((const char *) src1->data + (j % src1->ne[1]) * src1->nb[1] + t * src1->nb[2]);
+                for (int64_t k = 0; k < ne0; k++) a[k] = f16r(x[k]);
+                float * y = (float *) ((char *) dst->data + j * dst->nb[1] + t * dst->nb[2]);
+                const std::vector<float> & We = Ws[e];
+                for (int64_t r = 0; r < ne1; r++) {
+                    const float * wr = We.data() + r * ne0;
+                    float s = 0;
+                    for (int64_t k = 0; k < ne0; k++) s += wr[k] * a[k];
+                    y[r] = s;
+                }
+            }
+        }
+    };
+    std::vector<std::thread> th;
+    for (int i = 1; i < m->n_threads; i++) th.emplace_back(work, i);
+    work(0);
+    for (auto & x : th) x.join();
+    return true;
+}
+
+struct Run { std::vector<float> logits; std::string text; };
+
+Run run(llama_model * model, const std::vector<llama_token> & prompt, int n_threads, int n_gen) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 2048; cp.n_batch = 512; cp.n_ubatch = 512;
+    cp.n_threads = n_threads; cp.n_threads_batch = n_threads;
+    llama_context * ctx = llama_init_from_model(model, cp);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    Run out;
+    std::vector<llama_token> toks = prompt;
+    llama_batch b = llama_batch_get_one(toks.data(), (int32_t) toks.size());
+    if (llama_decode(ctx, b) != 0) { std::fprintf(stderr, "decode failed\n"); exit(1); }
+    const int nv = llama_vocab_n_tokens(vocab);
+    const float * lg = llama_get_logits_ith(ctx, -1);
+    out.logits.assign(lg, lg + nv);
+    llama_token tok = (llama_token) (std::max_element(out.logits.begin(), out.logits.end()) - out.logits.begin());
+    for (int i = 0; i < n_gen; i++) {
+        char piece[256];
+        const int n = llama_token_to_piece(vocab, tok, piece, sizeof(piece), 0, false);
+        if (n > 0) out.text.append(piece, (size_t) n);
+        if (llama_vocab_is_eog(vocab, tok)) break;
+        llama_batch one = llama_batch_get_one(&tok, 1);
+        if (llama_decode(ctx, one) != 0) break;
+        const float * l = llama_get_logits_ith(ctx, -1);
+        tok = (llama_token) (std::max_element(l, l + nv) - l);
+    }
+    llama_free(ctx);
+    return out;
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    if (argc < 2) { std::fprintf(stderr, "usage: %s <model.gguf>\n", argv[0]); return 2; }
+    const char * th = std::getenv("RNLLAMA_THREADS");
+    const int n_threads = th ? std::atoi(th) : 4;
+    llama_backend_init();
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model * model = llama_model_load_from_file(argv[1], mp);
+    if (!model) { std::fprintf(stderr, "load failed\n"); return 1; }
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    const std::string text =
+        "<|im_start|>user\nThe harbor town of Saltmere wakes before dawn, when the gulls fight over the night's catch. "
+        "Captain Odrin keeps a ledger of every debt owed to him, and he never forgets a name. The lighthouse keeper, "
+        "Maren, swears the lamp went dark for an hour the night the ship vanished. Describe the harbor at dawn in two "
+        "sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    std::vector<llama_token> prompt(text.size() + 8);
+    const int n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), prompt.data(), (int32_t) prompt.size(), false, true);
+    prompt.resize((size_t) std::max(n, 0));
+    std::printf("prompt: %zu tokens\n", prompt.size());
+
+    Run cpu = run(model, prompt, n_threads, 24);
+
+    Mock mock;
+    mock.n_threads = n_threads;
+    ggml_cpu_mmid_offload off = {};
+    off.ctx = &mock; off.min_tokens = 32;
+    off.begin = mock_begin; off.pack = mock_pack; off.run = mock_run;
+    ggml_cpu_set_mmid_offload(&off);
+    Run npu = run(model, prompt, n_threads, 24);
+    ggml_cpu_set_mmid_offload(nullptr);
+
+    std::printf("offload: %ld ops taken, %ld declined\n", mock.taken.load(), mock.declined.load());
+    for (const auto & r : mock.reasons) std::printf("  declined %ld: %s\n", r.second, r.first.c_str());
+    std::printf("tiles: %ld checked against ggml's dequantization, %ld off by more than 2e-3 (worst %.2e)\n",
+                mock.tiles_checked.load(), mock.tiles_bad.load(), mock.worst_tile_err);
+    double dmax = 0;
+    for (size_t i = 0; i < cpu.logits.size(); i++) dmax = std::max(dmax, (double) std::fabs(cpu.logits[i] - npu.logits[i]));
+    const long top_cpu = (long) (std::max_element(cpu.logits.begin(), cpu.logits.end()) - cpu.logits.begin());
+    const long top_npu = (long) (std::max_element(npu.logits.begin(), npu.logits.end()) - npu.logits.begin());
+    std::printf("logits: top token %ld (CPU) / %ld (offload), largest difference %.3f\n", top_cpu, top_npu, dmax);
+    std::printf("CPU:     %s\noffload: %s\n", cpu.text.c_str(), npu.text.c_str());
+    const bool ok = mock.taken > 0 && mock.tiles_bad == 0 && top_cpu == top_npu;
+    std::printf("RESULT %s\n", ok ? "PASS" : "FAIL");
+    llama_model_free(model);
+    return ok ? 0 : 1;
+}
