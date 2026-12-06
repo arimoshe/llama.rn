@@ -1696,21 +1696,27 @@ static size_t ggml_ec_budget(void) {
     return mb > 0 ? (size_t) mb * 1024 * 1024 : 0;
 }
 
-// MemAvailable in bytes, 0 if unknown
-static size_t ggml_ec_mem_available(void) {
-    FILE * f = fopen("/proc/meminfo", "r");
+// A "<key>: <n> kB" line of a /proc file, in bytes; 0 if missing
+static size_t ggml_ec_proc_kb(const char * path, const char * key) {
+    FILE * f = fopen(path, "r");
     if (!f) {
         return 0;
     }
     char line[256];
+    const size_t klen = strlen(key);
     unsigned long long kb = 0;
     while (fgets(line, sizeof(line), f)) {
-        if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+        if (strncmp(line, key, klen) == 0 && line[klen] == ':' && sscanf(line + klen + 1, " %llu", &kb) == 1) {
             break;
         }
     }
     fclose(f);
     return (size_t) kb * 1024;
+}
+
+// MemAvailable in bytes, 0 if unknown
+static size_t ggml_ec_mem_available(void) {
+    return ggml_ec_proc_kb("/proc/meminfo", "MemAvailable");
 }
 
 // Left free beside the cache: the app, the slices a prompt passes through,
@@ -1720,8 +1726,18 @@ static size_t ggml_ec_mem_available(void) {
 #define GGML_EC_RESERVE ((size_t) 2048 * 1024 * 1024)
 #define GGML_EC_MIN     ((size_t)  256 * 1024 * 1024)
 
+// The app's own memory may grow to this share of the phone's. Android keeps
+// its memory nearly full of cached apps it closes on demand, so MemAvailable
+// says little about what one foreground app can have: on a 12 GB phone
+// (10.8 GB to Android) it read 1.4 GB after loading Qwen4-35B-A3B, yet a 2 GB
+// cache ran a whole benchmark at 4.3 GB of private memory (RssAnon), while a
+// 3 GB cache with 2048-token batches was killed at 5.2 GB.
+#define GGML_EC_SHARE 0.45
+
 // The requested budget capped at what is available now, the cache's own
-// slices counted as available (they are what it would give back).
+// slices counted as available (they are what it would give back), or at the
+// app's share of the phone's memory less what it holds besides the cache,
+// whichever allows more.
 // LLAMA_EXPERT_CACHE_NO_CAP=1 keeps the requested budget.
 static size_t ggml_ec_effective_budget(size_t requested) {
     const char * nocap = getenv("LLAMA_EXPERT_CACHE_NO_CAP");
@@ -1734,7 +1750,16 @@ static size_t ggml_ec_effective_budget(size_t requested) {
     if (avail == 0) {
         return requested;
     }
-    const size_t room = avail + g_ec.used > GGML_EC_RESERVE ? avail + g_ec.used - GGML_EC_RESERVE : 0;
+    size_t room = avail + g_ec.used > GGML_EC_RESERVE ? avail + g_ec.used - GGML_EC_RESERVE : 0;
+    const size_t total = ggml_ec_proc_kb("/proc/meminfo", "MemTotal");
+    const size_t anon  = ggml_ec_proc_kb("/proc/self/status", "RssAnon");
+    if (total > 0 && anon > 0) {
+        const size_t share = (size_t) (GGML_EC_SHARE * (double) total);
+        const size_t other = anon > g_ec.used ? anon - g_ec.used : 0;
+        if (share > other && share - other > room) {
+            room = share - other;
+        }
+    }
     size_t budget = requested < room ? requested : room;
     if (budget < GGML_EC_MIN) {
         budget = requested < GGML_EC_MIN ? requested : GGML_EC_MIN;
