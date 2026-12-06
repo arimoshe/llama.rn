@@ -258,6 +258,12 @@ export type NativeContextParams = {
    * Number of layers to keep MoE weights on CPU
    */
   n_cpu_moe?: number
+  /**
+   * Every layer's expert tensors (ffn_{up,down,gate,gate_up}_exps) on the CPU, the other weights wherever
+   * n_gpu_layers / devices put them. With expert_cache_mb the experts stay in the file and stream through the
+   * CPU's expert cache while, e.g., the Hexagon NPU holds the layers around them.
+   */
+  cpu_experts?: boolean
 
   /**
    * Memory budget (MiB) for the cross-turn KV prefix cache on recurrent/hybrid

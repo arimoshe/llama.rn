@@ -145,3 +145,6 @@ rnllama_test(snapshot_probe snapshot_probe.cpp NATIVE_SIMD)
 
 # The NPU MUL_MAT_ID offload's host side (ggml-hexagon/mmid-host.h) on a real model, the NPU stood in for.
 rnllama_test(npu_offload_probe npu_offload_probe.cpp NATIVE_SIMD)
+
+# Per-op CPU time of a prompt batch, marked by whether the Hexagon NPU has the op.
+rnllama_test(op_profile op_profile.cpp NATIVE_SIMD)

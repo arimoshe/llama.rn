@@ -489,10 +489,18 @@ static common_grammar makeGrammar(common_grammar_type type, std::string grammar)
         cparams.rope_freq_scale = getPropertyAsFloat(params, "rope_freq_scale", cparams.rope_freq_scale);
 
         int n_cpu_moe = getPropertyAsInt(params, "n_cpu_moe", 0);
-        if (n_cpu_moe > 0) {
+        // cpu_experts: every layer's experts on the CPU (with expert_cache_mb, streamed from the file), the other
+        // weights wherever n_gpu_layers / devices put them (the Hexagon NPU for Qwen4's layers around them)
+        const bool cpu_experts = getPropertyAsBool(params, "cpu_experts", false);
+        if (n_cpu_moe > 0 || cpu_experts) {
             static std::list<std::string> buft_overrides;
-            for (int i = 0; i < n_cpu_moe; ++i) {
-                std::string pattern = "blk\\." + std::to_string(i) + "\\.ffn_(up|down|gate)_exps";
+            buft_overrides.clear();
+            if (cpu_experts) {
+                buft_overrides.push_back("\\.ffn_(up|down|gate|gate_up)_exps");
+                cparams.tensor_buft_overrides.push_back({buft_overrides.back().c_str(), rnllama::backend_cpu_buffer_type()});
+            }
+            for (int i = 0; !cpu_experts && i < n_cpu_moe; ++i) {
+                std::string pattern = "blk\\." + std::to_string(i) + "\\.ffn_(up|down|gate|gate_up)_exps";
                 buft_overrides.push_back(pattern);
                 cparams.tensor_buft_overrides.push_back({buft_overrides.back().c_str(), rnllama::backend_cpu_buffer_type()});
             }
