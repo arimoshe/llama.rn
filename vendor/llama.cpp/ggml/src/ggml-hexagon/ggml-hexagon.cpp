@@ -7996,6 +7996,7 @@ struct ggml_hexagon_mmid_offload {
     // counters for the log
     uint64_t n_ops = 0, n_declined = 0, n_failed = 0, n_tokens = 0, n_experts = 0;
     uint64_t us_begin = 0, us_pack = 0, us_run = 0, bytes_packed = 0;
+    const char * last_decline = nullptr;  // why the latest op was left to the CPU
     int64_t  t_pack0 = 0;
     std::string stats_path;   // LLAMA_NPU_PROMPT_STATS_FILE: the counters, rewritten after each op
 };
@@ -8078,17 +8079,36 @@ static bool ggml_hexagon_mmid_rebuild(ggml_hexagon_mmid_offload * o, const ggml_
     return true;
 }
 
+// A declined op is counted and, now and then, written out with its reason (the log's only view of it).
+static bool ggml_hexagon_mmid_decline(ggml_hexagon_mmid_offload * o, const char * why) {
+    o->n_declined++;
+    o->last_decline = why;
+    if ((o->n_declined & (o->n_declined - 1)) == 0) {  // 1, 2, 4, 8, ...
+        ggml_hexagon_mmid_write_stats(o);
+    }
+    return false;
+}
+
 static bool ggml_hexagon_mmid_begin(void * vctx, const struct ggml_tensor * dst) {
     auto * o = (ggml_hexagon_mmid_offload *) vctx;
     const int64_t t0 = ggml_hexagon_mmid_now_us();
     const ggml_tensor * src0 = dst->src[0], * src1 = dst->src[1], * ids = dst->src[2];
-    if (o->sess->last_error > HTP_STATUS_OK ||
-        !ggml_hexagon_is_iq_type(src0->type) || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
-        dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) ||
-        !ggml_is_contiguous(ids) || !ggml_is_contiguous(dst) || src0->ne[0] % QK_K != 0 || src0->ne[1] % 32 != 0 ||
-        src0->ne[3] != 1 || src1->ne[3] != 1) {
-        o->n_declined++;
-        return false;
+    if (o->sess->last_error > HTP_STATUS_OK) {
+        return ggml_hexagon_mmid_decline(o, "the NPU reported an error earlier");
+    }
+    if (!ggml_hexagon_is_iq_type(src0->type)) {
+        return ggml_hexagon_mmid_decline(o, "experts not in an IQ2/IQ3 type");
+    }
+    // the expert ids are a view of the top-k sort ([n_used] of each [n_expert] row): rows may be strided
+    if (src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || dst->type != GGML_TYPE_F32 ||
+        ids->nb[0] != sizeof(int32_t) || ids->ne[2] != 1 || ids->ne[3] != 1) {
+        return ggml_hexagon_mmid_decline(o, "unexpected tensor types");
+    }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return ggml_hexagon_mmid_decline(o, "non-contiguous weights or activations");
+    }
+    if (src0->ne[0] % QK_K != 0 || src0->ne[1] % 32 != 0 || src0->ne[3] != 1 || src1->ne[3] != 1) {
+        return ggml_hexagon_mmid_decline(o, "matrix shape not in whole tiles");
     }
     const int64_t key[10] = { src0->type, src0->ne[0], src0->ne[1], src0->ne[2], src1->ne[0], src1->ne[1], src1->ne[2],
                               ids->ne[0], ids->ne[1], 1 };
@@ -8097,19 +8117,21 @@ static bool ggml_hexagon_mmid_begin(void * vctx, const struct ggml_tensor * dst)
         ggml_hexagon_mmid_rebuild(o, src0, src1, ids);
     }
     if (!o->key_ok) {
-        o->n_declined++;
-        return false;
+        return ggml_hexagon_mmid_decline(o, "no NPU plan for this shape (see the native log)");
     }
     memcpy(o->a->data, src1->data, ggml_nbytes(src1));
-    memcpy(o->ids->data, ids->data, ggml_nbytes(ids));
+    for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+        memcpy((char *) o->ids->data + i1 * o->ids->nb[1], (const char *) ids->data + i1 * ids->nb[1],
+               (size_t) ids->ne[0] * sizeof(int32_t));
+    }
     o->src0 = src0;
     o->dst  = (ggml_tensor *) dst;
 
     // the experts this batch uses, read ahead from storage while the threads start packing
     const int n_as = (int) src0->ne[2];
     std::vector<uint8_t> used(n_as, 0);
-    const int32_t * id = (const int32_t *) ids->data;
-    for (int64_t i = 0; i < ggml_nelements(ids); i++) {
+    const int32_t * id = (const int32_t *) o->ids->data;
+    for (int64_t i = 0; i < ggml_nelements(o->ids); i++) {
         if (id[i] >= 0 && id[i] < n_as) used[id[i]] = 1;
     }
     o->units.clear();
@@ -8192,9 +8214,10 @@ static void ggml_backend_hexagon_mmid_offload_stats(void * vctx, char * buf, siz
     auto * o = (ggml_hexagon_mmid_offload *) vctx;
     if (!o || !buf || n == 0) return;
     snprintf(buf, n, "%llu ops on the NPU (declined %llu, failed %llu) · %llu experts packed (%.2f GB) · "
-             "begin %.0f ms, pack %.0f ms, NPU %.0f ms",
+             "begin %.0f ms, pack %.0f ms, NPU %.0f ms%s%s",
              (unsigned long long) o->n_ops, (unsigned long long) o->n_declined, (unsigned long long) o->n_failed,
-             (unsigned long long) o->n_experts, o->bytes_packed / 1e9, o->us_begin / 1e3, o->us_pack / 1e3, o->us_run / 1e3);
+             (unsigned long long) o->n_experts, o->bytes_packed / 1e9, o->us_begin / 1e3, o->us_pack / 1e3, o->us_run / 1e3,
+             o->last_decline ? " · last declined: " : "", o->last_decline ? o->last_decline : "");
 }
 
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {

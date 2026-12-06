@@ -530,6 +530,17 @@ bool llama_rn_context::attachThreadpoolsIfAvailable() {
 // The MoE multiplies of prompt batches (ggml-cpu MUL_MAT_ID) on the Hexagon NPU when the experts are IQ2/IQ3
 // types streamed from storage: the CPU's threads pack each op's experts into the NPU's tiles, the NPU multiplies.
 // Writing stays on the CPU. Off unless LLAMA_NPU_PROMPT_EXPERTS is set (the app's "NPU for prompts").
+// The app reads LLAMA_NPU_PROMPT_STATS_FILE after each call; until the offload writes its counters there,
+// this says whether it is on and, if not, why.
+static void rn_npu_note(const char * text) {
+    const char * path = getenv("LLAMA_NPU_PROMPT_STATS_FILE");
+    if (!path || !*path) return;
+    if (FILE * f = fopen(path, "w")) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
 void llama_rn_context::enableNpuPromptExperts() {
     disableNpuPromptExperts();
     const char * env = getenv("LLAMA_NPU_PROMPT_EXPERTS");
@@ -540,6 +551,7 @@ void llama_rn_context::enableNpuPromptExperts() {
     ggml_backend_dev_t dev = ggml_backend_dev_by_name("HTP0");
     if (!dev) {
         LOG_WARNING("npu prompt experts: no Hexagon device (HTP0) in this build or phone");
+        rn_npu_note("off: no Hexagon device (HTP0) in this build or phone");
         return;
     }
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
@@ -551,11 +563,13 @@ void llama_rn_context::enableNpuPromptExperts() {
         ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu), "ggml_backend_cpu_set_mmid_offload") : nullptr;
     if (!mk || !fr || !set) {
         LOG_WARNING("npu prompt experts: this build has no MUL_MAT_ID offload");
+        rn_npu_note("off: this build has no MUL_MAT_ID offload");
         return;
     }
     npu_offload_backend = ggml_backend_dev_init(dev, nullptr);
     if (!npu_offload_backend) {
         LOG_WARNING("npu prompt experts: could not open the Hexagon backend");
+        rn_npu_note("off: could not open the Hexagon backend");
         return;
     }
     struct ggml_cpu_mmid_offload off = {};
@@ -563,11 +577,15 @@ void llama_rn_context::enableNpuPromptExperts() {
     if (!npu_offload) {
         ggml_backend_free(npu_offload_backend);
         npu_offload_backend = nullptr;
+        rn_npu_note("off: the Hexagon backend refused the offload");
         return;
     }
     npu_offload_free = fr;
     set(&off);
     LOG_INFO("npu prompt experts: on (batches of %d tokens or more)", min_tokens);
+    char note[96];
+    snprintf(note, sizeof(note), "on, no op yet (batches of %d tokens or more)", min_tokens);
+    rn_npu_note(note);
 }
 
 void llama_rn_context::disableNpuPromptExperts() {
