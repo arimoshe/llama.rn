@@ -498,6 +498,12 @@ static common_grammar makeGrammar(common_grammar_type type, std::string grammar)
             if (cpu_experts) {
                 buft_overrides.push_back("\\.ffn_(up|down|gate|gate_up)_exps");
                 cparams.tensor_buft_overrides.push_back({buft_overrides.back().c_str(), rnllama::backend_cpu_buffer_type()});
+                // and the output layer: llama.cpp reserves its logits for every token of a prompt batch
+                // (n_ubatch x n_vocab floats, 4 GB for Qwen4 at 4096), more than one Hexagon session can map
+                // (max_vmem ~3.3 GB); the CPU's reservation stays mostly untouched (only the last token's
+                // logits are computed)
+                buft_overrides.push_back("^output\\.weight$");
+                cparams.tensor_buft_overrides.push_back({buft_overrides.back().c_str(), rnllama::backend_cpu_buffer_type()});
             }
             for (int i = 0; !cpu_experts && i < n_cpu_moe; ++i) {
                 std::string pattern = "blk\\." + std::to_string(i) + "\\.ffn_(up|down|gate|gate_up)_exps";

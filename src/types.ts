@@ -261,7 +261,8 @@ export type NativeContextParams = {
   /**
    * Every layer's expert tensors (ffn_{up,down,gate,gate_up}_exps) on the CPU, the other weights wherever
    * n_gpu_layers / devices put them. With expert_cache_mb the experts stay in the file and stream through the
-   * CPU's expert cache while, e.g., the Hexagon NPU holds the layers around them.
+   * CPU's expert cache while, e.g., the Hexagon NPU holds the layers around them. The output layer stays on the CPU
+   * too: llama.cpp reserves logits for every token of a prompt batch, which a Hexagon session cannot map.
    */
   cpu_experts?: boolean
 
