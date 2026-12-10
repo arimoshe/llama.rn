@@ -2629,6 +2629,67 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 static struct ggml_cpu_mmid_offload g_mmid_offload;
 static volatile bool g_mmid_offload_go;
 
+// Duty cycle (ggml_cpu_set_duty_cycle). Thread 0 decides, before a node's closing barrier, whether the
+// threads rest after it and for how long (g_duty_rest_node / g_duty_rest_us, ordered by the barrier);
+// every thread then sleeps that long, so all the cores are idle together.
+static atomic_int g_duty_permille   = 1000;   // 1000: off
+static atomic_int g_duty_period_us  = 100000;
+static uint64_t   g_duty_work_start = 0;      // thread 0 only
+static const struct ggml_cgraph * volatile g_duty_rest_graph = NULL;
+static volatile int      g_duty_rest_node = -1;
+static volatile int64_t  g_duty_rest_us   = 0;
+static atomic_uint_least64_t g_duty_rested_us = 0;
+static atomic_uint_least64_t g_duty_rests     = 0;
+
+void ggml_cpu_set_duty_cycle(float duty, int period_ms) {
+    const int d = duty >= 1.0f ? 1000 : duty <= 0.05f ? 50 : (int) (duty * 1000.0f + 0.5f);
+    atomic_store(&g_duty_permille, d);
+    if (period_ms > 0) {
+        atomic_store(&g_duty_period_us, period_ms * 1000);
+    }
+}
+
+float ggml_cpu_duty_cycle(void) {
+    return atomic_load(&g_duty_permille) / 1000.0f;
+}
+
+void ggml_cpu_duty_stats(uint64_t * rested_us, uint64_t * rests) {
+    if (rested_us) *rested_us = atomic_load(&g_duty_rested_us);
+    if (rests)     *rests     = atomic_load(&g_duty_rests);
+}
+
+static void ggml_duty_sleep_us(int64_t us) {
+#if defined(_WIN32)
+    Sleep((DWORD) ((us + 999) / 1000));
+#else
+    struct timespec ts = { (time_t) (us / 1000000), (long) ((us % 1000000) * 1000) };
+    nanosleep(&ts, NULL);
+#endif
+}
+
+// Thread 0, at the end of node_n: how long the threads rest after it (0: none).
+static int64_t ggml_duty_rest_after(void) {
+    const int d = atomic_load_explicit(&g_duty_permille, memory_order_relaxed);
+    const int64_t now = ggml_time_us();
+    if (d >= 1000) {
+        g_duty_work_start = now;
+        return 0;
+    }
+    const int64_t period = atomic_load_explicit(&g_duty_period_us, memory_order_relaxed);
+    int64_t work = now - (int64_t) g_duty_work_start;
+    // idle since the last stretch (between calls): it starts again now
+    if (g_duty_work_start == 0 || work > 20 * period) {
+        g_duty_work_start = now;
+        return 0;
+    }
+    if (work < period * d / 1000) {
+        return 0;
+    }
+    int64_t rest = work * (1000 - d) / d;
+    if (rest > 2000000) rest = 2000000;   // a single long node: rest at most 2 s at a time
+    return rest;
+}
+
 void ggml_cpu_set_mmid_offload(const struct ggml_cpu_mmid_offload * offload) {
     if (offload) {
         g_mmid_offload = *offload;
@@ -4501,7 +4562,25 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         if (node_n + 1 < cgraph->n_nodes) {
+            // written at every node end, so a mark from an earlier graph (llama.cpp reuses its graphs)
+            // never matches
+            if (state->ith == 0) {
+                const int64_t rest = ggml_duty_rest_after();
+                g_duty_rest_us    = rest;
+                g_duty_rest_graph = cgraph;
+                g_duty_rest_node  = rest > 0 ? node_n : -1;
+            }
             ggml_barrier(state->threadpool);
+            // the duty cycle's rest: every thread, together
+            if (g_duty_rest_node == node_n && g_duty_rest_graph == cgraph && g_duty_rest_us > 0) {
+                const int64_t rest = g_duty_rest_us;
+                ggml_duty_sleep_us(rest);
+                if (state->ith == 0) {
+                    atomic_fetch_add(&g_duty_rested_us, (uint64_t) rest);
+                    atomic_fetch_add(&g_duty_rests, 1);
+                    g_duty_work_start = ggml_time_us();
+                }
+            }
         }
 
 #ifdef GGML_EXPERT_CACHE

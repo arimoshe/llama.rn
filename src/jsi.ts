@@ -92,6 +92,10 @@ declare global {
     threads: number,
     threadsBatch?: number,
   ) => { threads: number; threadsBatch: number } | null
+  var llamaSetDutyCycle: (
+    duty?: number,
+    periodMs?: number,
+  ) => { duty: number; restedMs: number; rests: number }
   var llamaGetPrefillProgress: (
     contextId: number,
   ) => { done: number; total: number; start: number } | null

@@ -1372,6 +1372,28 @@ namespace rnllama_jsi {
         );
         runtime.global().setProperty(runtime, "llamaSetThreads", setThreads);
 
+        // The CPU's duty cycle, for heat (ggml_cpu_set_duty_cycle): below 1 the threads rest together, so the
+        // cores are busy about `duty` of the time. Process-wide; a period <= 0 keeps the current one. Returns
+        // the duty now set and the rest totals since the app started.
+        auto setDutyCycle = jsi::Function::createFromHostFunction(runtime,
+            jsi::PropNameID::forAscii(runtime, "llamaSetDutyCycle"),
+            2,
+            [](jsi::Runtime& runtime, const jsi::Value& thisValue, const jsi::Value* arguments, size_t count) -> jsi::Value {
+                if (count > 0 && arguments[0].isNumber()) {
+                    const int period = count > 1 && arguments[1].isNumber() ? (int) arguments[1].asNumber() : 0;
+                    ggml_cpu_set_duty_cycle((float) arguments[0].asNumber(), period);
+                }
+                uint64_t rested_us = 0, rests = 0;
+                ggml_cpu_duty_stats(&rested_us, &rests);
+                jsi::Object out(runtime);
+                out.setProperty(runtime, "duty", (double) ggml_cpu_duty_cycle());
+                out.setProperty(runtime, "restedMs", (double) (rested_us / 1000));
+                out.setProperty(runtime, "rests", (double) rests);
+                return out;
+            }
+        );
+        runtime.global().setProperty(runtime, "llamaSetDutyCycle", setDutyCycle);
+
         auto toggleNativeLog = jsi::Function::createFromHostFunction(runtime,
             jsi::PropNameID::forAscii(runtime, "llamaToggleNativeLog"),
             2,

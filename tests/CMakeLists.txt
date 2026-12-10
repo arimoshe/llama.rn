@@ -148,3 +148,6 @@ rnllama_test(npu_offload_probe npu_offload_probe.cpp NATIVE_SIMD)
 
 # Per-op CPU time of a prompt batch, marked by whether the Hexagon NPU has the op.
 rnllama_test(op_profile op_profile.cpp NATIVE_SIMD)
+
+# The CPU duty cycle for heat (ggml_cpu_set_duty_cycle): rests happen, take their share, change nothing.
+rnllama_test(duty_probe duty_probe.cpp NATIVE_SIMD)

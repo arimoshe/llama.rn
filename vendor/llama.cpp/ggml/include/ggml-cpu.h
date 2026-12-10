@@ -167,6 +167,14 @@ extern "C" {
     };
     // NULL turns it off; the struct is copied
     GGML_BACKEND_API void ggml_cpu_set_mmid_offload(const struct ggml_cpu_mmid_offload * offload);
+
+    // Duty cycle, for heat: with duty < 1 every graph's threads rest together, at a node boundary, for
+    // work * (1 - duty) / duty after each stretch of about period_ms * duty of work, so the cores are busy
+    // about `duty` of the time (all of them idle at once, unlike fewer threads). 1 turns it off; it is
+    // process-wide and takes effect at the next node. The totals are since the process started.
+    GGML_BACKEND_API void ggml_cpu_set_duty_cycle(float duty, int period_ms);
+    GGML_BACKEND_API float ggml_cpu_duty_cycle(void);
+    GGML_BACKEND_API void ggml_cpu_duty_stats(uint64_t * rested_us, uint64_t * rests);
     // A layer's router (ffn_gate_inp), ffn norm weights and selection bias,
     // for guessing its experts from the layer before and reading them ahead
     // (LLAMA_EXPERT_PREFETCH). `owner` is the model, whose routers are

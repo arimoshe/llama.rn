@@ -115,6 +115,7 @@ const jsiBindingKeys = [
   'llamaStopCompletion',
   'llamaGetPrefillProgress',
   'llamaSetThreads',
+  'llamaSetDutyCycle',
   'llamaApplyLoraAdapters',
   'llamaRemoveLoraAdapters',
   'llamaGetLoadedLoraAdapters',
@@ -950,6 +951,18 @@ export class LlamaContext {
   setThreads(threads: number, threadsBatch?: number): { threads: number; threadsBatch: number } | null {
     const { llamaSetThreads } = getJsi()
     return llamaSetThreads(this.id, threads, threadsBatch)
+  }
+
+  /**
+   * The CPU's duty cycle, for heat (process-wide, every context): below 1 the
+   * compute threads rest together at a graph node boundary, so the cores are
+   * busy about `duty` of the time, in stretches of about `periodMs * duty`
+   * (default 100 ms). 1 turns it off. Without an argument it only reads.
+   * Returns the duty set and the rests since the app started.
+   */
+  setDutyCycle(duty?: number, periodMs?: number): { duty: number; restedMs: number; rests: number } {
+    const { llamaSetDutyCycle } = getJsi()
+    return llamaSetDutyCycle(duty, periodMs)
   }
 
   tokenize(
