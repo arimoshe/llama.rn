@@ -687,7 +687,16 @@ void llama_rn_context_completion::loadPrompt(const std::vector<std::string> &med
                 LOG_INFO("restored state checkpoint: reusing %d/%zu prompt tokens",
                     n_past, num_prompt_tokens);
             } else {
-                LOG_WARNING("no usable state checkpoint (recurrent/hybrid/SWA model), doing full cache clear");
+                {
+                    // What there was to restore from, for the host's log.
+                    std::string have;
+                    for (const auto &ck : state_checkpoints) {
+                        have += (have.empty() ? "" : ",") + std::to_string(ck.n_tokens()) + (ck.file.empty() ? "" : "f");
+                    }
+                    LOG_WARNING("no usable state checkpoint (recurrent/hybrid/SWA model), doing full cache clear: "
+                        "prompt %zu tokens, %zu shared with the cache, checkpoints at [%s]",
+                        num_prompt_tokens, n_common, have.c_str());
+                }
                 llama_memory_clear(kv, false);
                 // In-RAM snapshots lean on the live attention cells just
                 // dropped; stored ones are whole states and stay valid (the

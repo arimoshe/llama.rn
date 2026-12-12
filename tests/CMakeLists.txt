@@ -151,3 +151,4 @@ rnllama_test(op_profile op_profile.cpp NATIVE_SIMD)
 
 # The CPU duty cycle for heat (ggml_cpu_set_duty_cycle): rests happen, take their share, change nothing.
 rnllama_test(duty_probe duty_probe.cpp NATIVE_SIMD)
+rnllama_test(chat_reuse_probe chat_reuse_probe.cpp NATIVE_SIMD)

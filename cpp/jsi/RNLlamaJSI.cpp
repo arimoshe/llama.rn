@@ -1413,7 +1413,9 @@ namespace rnllama_jsi {
                             g_log_runtime = runtimePtr;
                         }
                         llama_log_set(logToJsCallback, nullptr);
+                        rnllama::rnllama_log_forward = true;
                     } else {
+                        rnllama::rnllama_log_forward = false;
                         {
                             std::lock_guard<std::mutex> lock(g_log_mutex);
                             g_log_handler.reset();

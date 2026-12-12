@@ -280,6 +280,9 @@ void log(const char *level, const char *function, int line, const char *format, 
 
 // Logging macros
 extern bool rnllama_verbose;
+// Set while the host listens to native logs (llamaToggleNativeLog): log()
+// then also hands its lines to llama.cpp's log callback, which reaches JS.
+extern std::atomic<bool> rnllama_log_forward;
 
 #if RNLLAMA_VERBOSE != 1
 #define LOG_VERBOSE(MSG, ...)

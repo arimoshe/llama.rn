@@ -166,10 +166,32 @@ enum llama_flash_attn_type flash_attn_type_from_str(const std::string & s) {
 }
 
 
+std::atomic<bool> rnllama_log_forward{false};
+
 void log(const char *level, const char *function, int line,
                        const char *format, ...)
 {
     va_list args;
+    if (rnllama_log_forward.load(std::memory_order_relaxed)) {
+        ggml_log_callback cb = nullptr;
+        void *ud = nullptr;
+        llama_log_get(&cb, &ud);
+        if (cb) {
+            // Long lines (a whole prompt's tokens) are cut: the host reads
+            // what happened, not the data.
+            char buf[1024];
+            const int head = snprintf(buf, sizeof(buf), "%s:%d ", function, line);
+            va_list fwd;
+            va_start(fwd, format);
+            if (head > 0 && head < (int) sizeof(buf)) vsnprintf(buf + head, sizeof(buf) - head, format, fwd);
+            va_end(fwd);
+            const size_t len = strlen(buf);
+            if (len + 1 < sizeof(buf)) { buf[len] = '\n'; buf[len + 1] = '\0'; }
+            const ggml_log_level lvl = strcmp(level, "ERROR") == 0 ? GGML_LOG_LEVEL_ERROR
+                : strcmp(level, "WARNING") == 0 ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO;
+            cb(lvl, buf, ud);
+        }
+    }
     #if defined(__ANDROID__)
         char prefix[256];
         snprintf(prefix, sizeof(prefix), "%s:%d %s", function, line, format);
