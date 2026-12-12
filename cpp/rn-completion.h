@@ -216,6 +216,11 @@ struct llama_rn_context_completion {
                                 size_t total_tokens, llama_pos &n_past_out);
     void evictStateCheckpoints();                 // enforce count / byte bounds
     void clearStateCheckpoints();                 // drop all snapshots
+    // Snapshots on storage outlive the context (and the app): an index of
+    // their tokens is kept beside them, and a later load of the same model
+    // (file, cache types, context) picks them up again.
+    void saveStateIndex() const;
+    bool loadStateIndex();
     void eraseStateCheckpointAt(size_t n_tokens); // drop the snapshot at a boundary
     // Drop snapshots whose state includes tokens after this position. A
     // checkpoint exactly at n_tokens represents [0, n_tokens) and stays valid.

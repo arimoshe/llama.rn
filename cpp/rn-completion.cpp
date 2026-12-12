@@ -1,6 +1,7 @@
 #include "rn-completion.h"
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <cstdio>
 #include "rn-llama.h"
@@ -168,16 +169,62 @@ void llama_rn_context_completion::probeStateCache() {
         llama_model_is_recurrent(model) ||
         llama_model_is_hybrid(model);
     if (state_cache_enabled && stateCacheOnDisk()) {
-        // Start empty: files left by an earlier load have no token index.
         mkdir(state_cache_dir.c_str(), 0700);
         if (DIR *d = opendir(state_cache_dir.c_str())) {
+            // One folder per model setup: the file (path, size, time), the
+            // cache types and the context. Snapshots only fit the setup that
+            // made them; another setup's folder is left for when it loads again.
+            struct stat mst {};
+            stat(parent_ctx->params.model.path.c_str(), &mst);
+            const std::string id = parent_ctx->params.model.path + "|" + std::to_string((long long) mst.st_size) + "|" +
+                std::to_string((long long) mst.st_mtime) + "|" + std::to_string((int) parent_ctx->params.cache_type_k) + "|" +
+                std::to_string((int) parent_ctx->params.cache_type_v) + "|" + std::to_string(parent_ctx->n_ctx);
+            uint64_t h = 1469598103934665603ULL;
+            for (unsigned char ch : id) { h ^= ch; h *= 1099511628211ULL; }
+            char key[24];
+            snprintf(key, sizeof(key), "m-%016llx", (unsigned long long) h);
+            const std::string mine = key;
+            // Snapshots from before the folders (no index), and all but the
+            // most recently used other setup: two models take turns (the chat
+            // and its page reader), more would only fill the storage.
+            std::string keep_other;
+            time_t keep_time = 0;
+            std::vector<std::string> others;
             while (struct dirent *e = readdir(d)) {
                 const std::string name = e->d_name;
+                const std::string path = state_cache_dir + "/" + name;
                 if (name.rfind("ckpt-", 0) == 0) {
-                    unlink((state_cache_dir + "/" + name).c_str());
+                    unlink(path.c_str());
+                } else if (name.rfind("m-", 0) == 0 && name != mine) {
+                    struct stat dst {};
+                    if (stat(path.c_str(), &dst) == 0 && dst.st_mtime >= keep_time) {
+                        if (!keep_other.empty()) others.push_back(keep_other);
+                        keep_other = name;
+                        keep_time = dst.st_mtime;
+                    } else {
+                        others.push_back(name);
+                    }
                 }
             }
             closedir(d);
+            for (const auto &o : others) {
+                const std::string od = state_cache_dir + "/" + o;
+                if (DIR *dd = opendir(od.c_str())) {
+                    while (struct dirent *e = readdir(dd)) {
+                        const std::string n = e->d_name;
+                        if (n != "." && n != "..") unlink((od + "/" + n).c_str());
+                    }
+                    closedir(dd);
+                }
+                rmdir(od.c_str());
+            }
+            state_cache_dir += "/" + mine;
+            mkdir(state_cache_dir.c_str(), 0700);
+            // Its time says when this setup was last used.
+            utimes(state_cache_dir.c_str(), nullptr);
+            if (loadStateIndex()) {
+                LOG_INFO("state cache: %zu snapshot(s) kept from an earlier load of this model", state_checkpoints.size());
+            }
         } else {
             LOG_WARNING("state cache dir %s unusable, keeping snapshots in RAM", state_cache_dir.c_str());
             state_cache_dir.clear();
@@ -232,7 +279,9 @@ void llama_rn_context_completion::evictStateCheckpoints() {
 
 void llama_rn_context_completion::clearStateCheckpoints() {
     for (const auto &c : state_checkpoints) rn_drop_checkpoint_file(c);
+    const bool had = !state_checkpoints.empty();
     state_checkpoints.clear();
+    if (had) saveStateIndex();
     // Boundary positions index into the current prompt; invalidated together.
     boundary_ckpts.clear();
     prompt_checkpoint_pending = false;
@@ -262,6 +311,7 @@ void llama_rn_context_completion::eraseStateCheckpointsAfter(size_t n_tokens) {
     if (state_checkpoints.size() != old_size) {
         LOG_VERBOSE("invalidated %zu state checkpoint(s) after position %zu",
             old_size - state_checkpoints.size(), n_tokens);
+        saveStateIndex();
     }
 }
 
@@ -360,6 +410,7 @@ void llama_rn_context_completion::captureStateCheckpoint(
     eraseStateCheckpointAt(n);
     state_checkpoints.push_back(std::move(ckpt));
     evictStateCheckpoints();
+    saveStateIndex();
     LOG_VERBOSE("captured state checkpoint: n_tokens=%zu, size=%.1f KiB, total=%zu",
         n, written / 1024.0, state_checkpoints.size());
 }
@@ -452,7 +503,92 @@ bool llama_rn_context_completion::restoreStateCheckpoint(size_t index) {
         return false;
     }
     c.last_used = ++state_ckpt_clock;
+    saveStateIndex();
     return true;
+}
+
+// index.bin: "RNSC" v1, then per snapshot its file name, size, recency and
+// tokens. Written whole to a temporary name and moved over the old one.
+static const uint32_t RN_STATE_INDEX_MAGIC = 0x43534e52; // "RNSC"
+
+void llama_rn_context_completion::saveStateIndex() const {
+    if (!stateCacheOnDisk()) return;
+    const std::string path = state_cache_dir + "/index.bin";
+    const std::string tmp = path + ".tmp";
+    FILE *f = fopen(tmp.c_str(), "wb");
+    if (f == nullptr) return;
+    bool ok = true;
+    auto put = [&](const void *p, size_t n) { ok = ok && fwrite(p, 1, n, f) == n; };
+    const uint32_t magic = RN_STATE_INDEX_MAGIC, ver = 1;
+    const uint64_t count = state_checkpoints.size();
+    put(&magic, 4); put(&ver, 4); put(&count, 8);
+    for (const auto &c : state_checkpoints) {
+        const size_t slash = c.file.find_last_of('/');
+        const std::string name = slash == std::string::npos ? c.file : c.file.substr(slash + 1);
+        const uint32_t name_len = (uint32_t) name.size();
+        const uint64_t bytes = c.file_bytes, used = c.last_used, n = c.tokens.size();
+        put(&name_len, 4); put(name.data(), name_len);
+        put(&bytes, 8); put(&used, 8); put(&n, 8);
+        put(c.tokens.data(), n * sizeof(llama_token));
+    }
+    if (fclose(f) != 0) ok = false;
+    if (ok) rename(tmp.c_str(), path.c_str());
+    else unlink(tmp.c_str());
+}
+
+bool llama_rn_context_completion::loadStateIndex() {
+    const std::string path = state_cache_dir + "/index.bin";
+    std::vector<std::string> listed;
+    FILE *f = fopen(path.c_str(), "rb");
+    if (f != nullptr) {
+        bool ok = true;
+        auto get = [&](void *p, size_t n) { ok = ok && fread(p, 1, n, f) == n; };
+        uint32_t magic = 0, ver = 0;
+        uint64_t count = 0;
+        get(&magic, 4); get(&ver, 4); get(&count, 8);
+        ok = ok && magic == RN_STATE_INDEX_MAGIC && ver == 1 && count < 100000;
+        for (uint64_t i = 0; ok && i < count; i++) {
+            uint32_t name_len = 0;
+            get(&name_len, 4);
+            if (!ok || name_len == 0 || name_len > 255) { ok = false; break; }
+            std::string name(name_len, '\0');
+            get(&name[0], name_len);
+            uint64_t bytes = 0, used = 0, n = 0;
+            get(&bytes, 8); get(&used, 8); get(&n, 8);
+            if (!ok || n == 0 || n > (uint64_t) parent_ctx->n_ctx || name.find('/') != std::string::npos) { ok = false; break; }
+            rn_state_checkpoint c;
+            c.tokens.resize(n);
+            get(c.tokens.data(), n * sizeof(llama_token));
+            c.file = state_cache_dir + "/" + name;
+            c.file_bytes = bytes;
+            c.last_used = used;
+            struct stat st {};
+            if (!ok || stat(c.file.c_str(), &st) != 0 || (uint64_t) st.st_size != bytes) continue;
+            listed.push_back(name);
+            state_ckpt_clock = std::max(state_ckpt_clock, used);
+            unsigned long long seq = 0;
+            if (sscanf(name.c_str(), "ckpt-%llu.bin", &seq) == 1) state_ckpt_file_seq = std::max<uint64_t>(state_ckpt_file_seq, seq);
+            state_checkpoints.push_back(std::move(c));
+        }
+        fclose(f);
+        if (!ok) {
+            state_checkpoints.clear();
+            listed.clear();
+        }
+    }
+    // Files the index does not name (a crash between a write and the index)
+    // are of no use: no one knows their tokens.
+    if (DIR *d = opendir(state_cache_dir.c_str())) {
+        while (struct dirent *e = readdir(d)) {
+            const std::string name = e->d_name;
+            if (name.rfind("ckpt-", 0) == 0 && std::find(listed.begin(), listed.end(), name) == listed.end()) {
+                unlink((state_cache_dir + "/" + name).c_str());
+            }
+        }
+        closedir(d);
+    }
+    evictStateCheckpoints();
+    return !state_checkpoints.empty();
 }
 
 std::vector<llama_pos> llama_rn_context_completion::snapshotMarkerPositions(
@@ -740,6 +876,19 @@ void llama_rn_context_completion::loadPrompt(const std::vector<std::string> &med
                 // turn (a rollback-0 model would otherwise freeze at its first
                 // snapshot). One split, only where seq_rm can't reuse in place.
                 boundary_ckpts.push_back((llama_pos) n_common);
+            }
+            if (!cold_ingest && stateCacheOnDisk()) {
+                // The prompt's last message boundary: everything before this
+                // reply. The next turn of the conversation (the reply as the
+                // template writes it, a tool's result) parts from the cache no
+                // earlier than here, so it is the restore point that leaves
+                // least to read again, after a reload of the model included.
+                const auto all = computeMessageBoundaries(text_tokens, /*min_gap*/ 1);
+                if (!all.empty() && all.back() > n_past && all.back() < (llama_pos) num_prompt_tokens) {
+                    boundary_ckpts.push_back(all.back());
+                    std::sort(boundary_ckpts.begin(), boundary_ckpts.end());
+                    boundary_ckpts.erase(std::unique(boundary_ckpts.begin(), boundary_ckpts.end()), boundary_ckpts.end());
+                }
             }
         }
         // The caller's block ends (snapshot_prefixes): snapshot there on warm
