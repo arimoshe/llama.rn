@@ -390,6 +390,13 @@ static common_grammar makeGrammar(common_grammar_type type, std::string grammar)
             } else {
                 unsetenv("LLAMA_NPU_PROMPT_EXPERTS");
             }
+            // writing on the NPU too: the MB of packed experts it keeps (ggml-hexagon's decode pool), 0 = off
+            int npuGenMb = getPropertyAsInt(params, "npu_gen_experts_mb", 0);
+            if (expertCacheMb > 0 && npuMin > 0 && npuGenMb > 0) {
+                setenv("LLAMA_NPU_GEN_EXPERTS_MB", std::to_string(npuGenMb).c_str(), 1);
+            } else {
+                unsetenv("LLAMA_NPU_GEN_EXPERTS_MB");
+            }
             std::string npuStats = getPropertyAsString(params, "npu_prompt_stats_file");
             if (expertCacheMb > 0 && npuMin > 0 && !npuStats.empty()) {
                 setenv("LLAMA_NPU_PROMPT_STATS_FILE", npuStats.c_str(), 1);

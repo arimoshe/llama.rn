@@ -195,6 +195,11 @@ export type NativeContextParams = {
    * time in begin, pack and on the NPU) (fork addition).
    */
   npu_prompt_stats_file?: string
+  /**
+   * Writing on the NPU too (with npu_prompt_experts and expert_cache_mb): the MB of packed experts the NPU
+   * keeps between tokens, so a written token packs only those it lacks. 0 (default): writing stays on the CPU.
+   */
+  npu_gen_experts_mb?: number
 
   /**
    * Override model metadata at load (fork addition), keyed as in the GGUF.

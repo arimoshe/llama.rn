@@ -1,0 +1,23 @@
+NPU writing: single-token (and up to 8-token) MUL_MAT_IDs of IQ2/IQ3 experts on the NPU through a pool of
+packed experts kept between tokens (LLAMA_NPU_GEN_EXPERTS_MB), sized after the first written token by the
+bytes each packed size takes; an op packs only the experts it misses, its ids rewritten to pool slots and its
+tokens padded to 8 rows for HMX. ggml-cpu offers small batches when the offload asks (decode), reads only the
+experts the offload lacks (need), and its other threads sleep while the NPU computes. Named zzzzzz-npugen to
+apply after the zzzzz-pwm patches of the same files.
+
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index 3bb464d..a8da98b 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -164,6 +164,11 @@ extern "C" {
+         bool (*begin)(void * ctx, const struct ggml_tensor * dst);
+         void (*pack)(void * ctx, const char * const * experts, int ith, int nth);
+         bool (*run)(void * ctx);
++        // writing on the NPU too: batches below min_tokens are offered as well (begin may still decline them)
++        bool   decode;
++        // after a begin that took the op, the experts (n_as bytes, 1 = needed) the CPU must still read for pack,
++        // or NULL for every expert the op uses (the offload keeps the others already packed)
++        const uint8_t * (*need)(void * ctx);
+     };
+     // NULL turns it off; the struct is copied
+     GGML_BACKEND_API void ggml_cpu_set_mmid_offload(const struct ggml_cpu_mmid_offload * offload);

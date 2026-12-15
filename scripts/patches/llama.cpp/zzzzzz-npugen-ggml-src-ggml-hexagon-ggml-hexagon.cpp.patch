@@ -1,0 +1,361 @@
+NPU writing: single-token (and up to 8-token) MUL_MAT_IDs of IQ2/IQ3 experts on the NPU through a pool of
+packed experts kept between tokens (LLAMA_NPU_GEN_EXPERTS_MB), sized after the first written token by the
+bytes each packed size takes; an op packs only the experts it misses, its ids rewritten to pool slots and its
+tokens padded to 8 rows for HMX. ggml-cpu offers small batches when the offload asks (decode), reads only the
+experts the offload lacks (need), and its other threads sleep while the NPU computes. Named zzzzzz-npugen to
+apply after the zzzzz-pwm patches of the same files.
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 4673b03..b8ef190 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -17,6 +17,8 @@
+ #include <cstddef>
+ #include <stdexcept>
+ #include <string>
++#include <map>
++#include <algorithm>
+ #include <sstream>
+ #include <iomanip>
+ #include <unordered_set>
+@@ -7922,10 +7924,44 @@ struct ggml_hexagon_mmid_offload {
+     std::vector<int32_t>   units;   // expert * n_col_tiles + column tile
+     // counters for the log
+     uint64_t n_ops = 0, n_declined = 0, n_failed = 0, n_tokens = 0, n_experts = 0;
++    int      min_tokens = 32;
+     uint64_t us_begin = 0, us_reads = 0, us_pack = 0, us_run = 0, bytes_packed = 0;
+     const char * last_decline = nullptr;  // why the latest op was left to the CPU
+     int64_t  t_pack0 = 0;
+     std::string stats_path;   // LLAMA_NPU_PROMPT_STATS_FILE: the counters, rewritten after each op
++
++    // ** writing (LLAMA_NPU_GEN_EXPERTS_MB): ops of up to GEN_ROWS tokens through pools of packed experts
++    static constexpr int GEN_ROWS = 8;   // HMX takes more than HTP_MM_HMX_MIN_NROWS rows: tokens padded to this
++    struct gen_pool {
++        hex_expert_pool       pool;
++        ggml_backend_buffer_t buf  = nullptr;
++        uint8_t *             base = nullptr;
++    };
++    struct gen_graph {   // one per op shape, over its pool
++        int64_t        key[10] = { 0 };
++        ggml_context * ctx = nullptr;
++        ggml_tensor *  w = nullptr, * a = nullptr, * ids = nullptr, * out = nullptr;
++        ggml_cgraph *  gf = nullptr;
++        ggml_backend_buffer_t abuf = nullptr;
++        gen_pool *     pool = nullptr;
++        size_t         matrix_size = 0;
++        int            n_col_tiles = 0;
++        bool           ok = false;
++    };
++    size_t gen_budget = 0;                              // bytes for all pools; 0: writing stays on the CPU
++    bool   gen_planned = false, gen_failed = false;
++    std::map<const void *, size_t> gen_seen;            // expert tensors of the first written token -> packed size
++    std::map<size_t, gen_pool> gen_pools;               // by packed matrix size
++    std::vector<gen_graph *> gen_graphs;
++    bool   op_gen = false;                              // the op in flight is a written one
++    gen_graph * gen_cur = nullptr;
++    int    gen_tokens = 0;
++    uint64_t gen_op_id = 0;
++    std::vector<int32_t> gen_slot;                      // expert -> its slot, this op
++    std::vector<uint8_t> gen_need;                      // expert -> to read and pack, this op
++    uint64_t gen_ops = 0, gen_hits = 0, gen_misses = 0, gen_declined = 0;
++    uint64_t us_gen_begin = 0, us_gen_reads = 0, us_gen_pack = 0, us_gen_run = 0;
++    const char * gen_last_decline = nullptr;
+ };
+ 
+ static void ggml_backend_hexagon_mmid_offload_stats(void * vctx, char * buf, size_t n);
+@@ -8016,8 +8052,181 @@ static bool ggml_hexagon_mmid_decline(ggml_hexagon_mmid_offload * o, const char
+     return false;
+ }
+ 
++// Writing: the pools, sized once the first written token has shown every expert tensor and its packed size.
++static void ggml_hexagon_mmid_gen_plan(ggml_hexagon_mmid_offload * o) {
++    o->gen_planned = true;
++    // budget shares by the bytes each packed size takes per token (tensors x size)
++    std::map<size_t, size_t> bytes, tensors;
++    for (auto & t : o->gen_seen) { bytes[t.second] += t.second; tensors[t.second]++; }
++    std::vector<std::pair<size_t, size_t>> per_size(bytes.begin(), bytes.end());
++    auto plan = hex_pool_plan(per_size, o->gen_budget, 1);
++    // each pool must hold at least one token's experts (8 per tensor, the most a token uses), or it only thrashes
++    for (auto & p : plan) {
++        if (p.second < 8 * (int) tensors[p.first]) { plan.clear(); break; }
++    }
++    if (plan.empty()) {
++        GGML_LOG_INFO("ggml-hex: npu writing: %zu MB cannot hold one token's experts; writing stays on the CPU\n", o->gen_budget >> 20);
++        o->gen_failed = true;
++        return;
++    }
++    auto buft = ggml_backend_get_default_buffer_type(o->be);
++    for (auto & p : plan) {
++        auto & gp = o->gen_pools[p.first];
++        gp.buf = ggml_backend_buft_alloc_buffer(buft, p.first * (size_t) p.second);
++        if (!gp.buf) {
++            GGML_LOG_ERROR("ggml-hex: npu writing: could not allocate %zu MB of shared memory; writing stays on the CPU\n",
++                           (p.first * (size_t) p.second) >> 20);
++            o->gen_failed = true;
++            return;
++        }
++        ggml_backend_buffer_set_usage(gp.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        gp.base = (uint8_t *) ggml_backend_buffer_get_base(gp.buf);
++        gp.pool.init(p.first, p.second);
++        GGML_LOG_INFO("ggml-hex: npu writing: pool of %d experts of %zu KB\n", p.second, p.first >> 10);
++    }
++}
++
++// The graph for a written op of this shape over its pool, built once.
++static ggml_hexagon_mmid_offload::gen_graph * ggml_hexagon_mmid_gen_graph(ggml_hexagon_mmid_offload * o, const ggml_tensor * src0,
++                                                                          const ggml_tensor * src1, const ggml_tensor * ids,
++                                                                          size_t matrix_size, int n_col_tiles) {
++    auto pit = o->gen_pools.find(matrix_size);
++    if (pit == o->gen_pools.end()) return nullptr;
++    const int64_t key[10] = { src0->type, src0->ne[0], src0->ne[1], src1->ne[0], src1->ne[1], ids->ne[0], (int64_t) matrix_size,
++                              pit->second.pool.n_slots, 0, 0 };
++    for (auto * g : o->gen_graphs) {
++        if (memcmp(g->key, key, sizeof(key)) == 0) return g;
++    }
++    auto * g = new ggml_hexagon_mmid_offload::gen_graph();
++    memcpy(g->key, key, sizeof(key));
++    o->gen_graphs.push_back(g);
++    g->pool = &pit->second;
++    g->matrix_size = matrix_size;
++    g->n_col_tiles = n_col_tiles;
++    const int P = pit->second.pool.n_slots, R = ggml_hexagon_mmid_offload::GEN_ROWS;
++    ggml_init_params ip = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(8, false), nullptr, true };
++    g->ctx = ggml_init(ip);
++    if (!g->ctx) return g;
++    g->w   = ggml_new_tensor_3d(g->ctx, src0->type, src0->ne[0], src0->ne[1], P);
++    g->a   = ggml_new_tensor_3d(g->ctx, GGML_TYPE_F32, src1->ne[0], src1->ne[1], R);
++    g->ids = ggml_new_tensor_2d(g->ctx, GGML_TYPE_I32, ids->ne[0], R);
++    g->out = ggml_mul_mat_id(g->ctx, g->w, g->a, g->ids);
++    htp_mm_kernel_params kp;
++    ggml_hexagon_precompute_matmul_params(o->sess, g->w, g->a, g->out, &kp);
++    if (kp.kernel_type != HTP_MM_KERNEL_HMX_2D || (size_t) kp.vtcm_size > o->sess->vtcm_size) {
++        GGML_LOG_INFO("ggml-hex: npu writing: no HMX plan for %s %lldx%lld, kept on the CPU\n", ggml_type_name(src0->type),
++                      (long long) src0->ne[0], (long long) src0->ne[1]);
++        return g;
++    }
++    auto buft = ggml_backend_get_default_buffer_type(o->be);
++    const size_t align = ggml_backend_buft_get_alignment(buft);
++    const size_t sa = GGML_PAD(ggml_nbytes(g->a), align), si = GGML_PAD(ggml_nbytes(g->ids), align);
++    g->abuf = ggml_backend_buft_alloc_buffer(buft, sa + si + GGML_PAD(ggml_nbytes(g->out), align));
++    if (!g->abuf) return g;
++    uint8_t * abase = (uint8_t *) ggml_backend_buffer_get_base(g->abuf);
++    if (ggml_backend_tensor_alloc(pit->second.buf, g->w, pit->second.base) != GGML_STATUS_SUCCESS ||
++        ggml_backend_tensor_alloc(g->abuf, g->a, abase) != GGML_STATUS_SUCCESS ||
++        ggml_backend_tensor_alloc(g->abuf, g->ids, abase + sa) != GGML_STATUS_SUCCESS ||
++        ggml_backend_tensor_alloc(g->abuf, g->out, abase + sa + si) != GGML_STATUS_SUCCESS) {
++        return g;
++    }
++    ((ggml_hexagon_tensor_extra *) g->w->extra)->flags |= GGML_HEXAGON_TENSOR_REPACK | GGML_HEXAGON_TENSOR_WEIGHT;
++    memset(g->a->data, 0, ggml_nbytes(g->a));
++    g->gf = ggml_new_graph_custom(g->ctx, 8, false);
++    ggml_build_forward_expand(g->gf, g->out);
++    g->ok = true;
++    return g;
++}
++
++static bool ggml_hexagon_mmid_gen_decline(ggml_hexagon_mmid_offload * o, const char * why) {
++    o->gen_declined++;
++    o->gen_last_decline = why;
++    return false;
++}
++
++// A written op (fewer tokens than a prompt batch): its experts from the pool, the missing ones read and packed.
++static bool ggml_hexagon_mmid_gen_begin(ggml_hexagon_mmid_offload * o, const struct ggml_tensor * dst) {
++    const int64_t t0 = ggml_hexagon_mmid_now_us();
++    const ggml_tensor * src0 = dst->src[0], * src1 = dst->src[1], * ids = dst->src[2];
++    if (o->gen_failed || o->sess->last_error > HTP_STATUS_OK) return false;
++    if (hex_mmid_reject_reason(dst) || ids->ne[1] > ggml_hexagon_mmid_offload::GEN_ROWS) {
++        return ggml_hexagon_mmid_gen_decline(o, "not an IQ2/IQ3 expert multiply of a few tokens");
++    }
++    const int n_col_tiles = (int) (hex_round_up(src0->ne[1], 32) / 32);
++    const size_t matrix_size = (size_t) n_col_tiles * 32 * ggml_hexagon_tiled_row_size(src0->type, src0->ne[0]);
++    if (!o->gen_planned) {
++        // the first written token: note every expert tensor; a tensor seen again is the next token
++        if (o->gen_seen.count(src0) == 0) {
++            o->gen_seen[src0] = matrix_size;
++            return false;
++        }
++        ggml_hexagon_mmid_gen_plan(o);
++        if (o->gen_failed) return false;
++    }
++    auto * g = ggml_hexagon_mmid_gen_graph(o, src0, src1, ids, matrix_size, n_col_tiles);
++    if (!g || !g->ok) return ggml_hexagon_mmid_gen_decline(o, "no NPU plan for this shape (see the native log)");
++
++    // a slot per expert the op uses; the misses are read and packed into theirs
++    const int n_as = (int) src0->ne[2];
++    const int n_tok = (int) ids->ne[1], n_used = (int) ids->ne[0];
++    std::vector<int32_t> idbuf((size_t) n_used * n_tok);
++    hex_mmid_copy_ids(ids, idbuf.data());
++    o->gen_slot.assign((size_t) n_as, -1);
++    o->gen_need.assign((size_t) n_as, 0);
++    o->units.clear();
++    o->gen_op_id++;
++    auto & pool = g->pool->pool;
++    for (int32_t e : idbuf) {
++        if (e < 0 || e >= n_as || o->gen_slot[(size_t) e] >= 0) continue;
++        bool miss = false;
++        const int slot = pool.claim(src0, n_as, e, o->gen_op_id, &miss);
++        if (slot < 0) {
++            for (int x = 0; x < n_as; x++) if (o->gen_need[(size_t) x]) pool.drop(o->gen_slot[(size_t) x]);
++            return ggml_hexagon_mmid_gen_decline(o, "the pool is smaller than one op");
++        }
++        o->gen_slot[(size_t) e] = slot;
++        if (miss) {
++            o->gen_need[(size_t) e] = 1;
++            o->gen_misses++;
++            for (int ct = 0; ct < n_col_tiles; ct++) o->units.push_back(e * n_col_tiles + ct);
++        } else {
++            o->gen_hits++;
++        }
++    }
++    // the activations and the ids, by slot, padded to GEN_ROWS tokens (the padding is zeros and token 0's experts)
++    const size_t tok_bytes = (size_t) src1->nb[2];
++    memcpy(g->a->data, src1->data, tok_bytes * (size_t) n_tok);
++    memset((char *) g->a->data + tok_bytes * (size_t) n_tok, 0, tok_bytes * (size_t) (ggml_hexagon_mmid_offload::GEN_ROWS - n_tok));
++    int32_t * gid = (int32_t *) g->ids->data;
++    for (int t = 0; t < ggml_hexagon_mmid_offload::GEN_ROWS; t++) {
++        for (int j = 0; j < n_used; j++) {
++            const int32_t e = idbuf[(size_t) (t < n_tok ? t : 0) * n_used + j];
++            gid[t * n_used + j] = e >= 0 && e < n_as ? o->gen_slot[(size_t) e] : 0;
++        }
++    }
++    o->op_gen  = true;
++    o->gen_cur = g;
++    o->gen_tokens = n_tok;
++    o->src0 = src0;
++    o->dst  = (ggml_tensor *) dst;
++    o->gen_ops++;
++    const int64_t t1 = ggml_hexagon_mmid_now_us();
++    o->us_gen_begin += (uint64_t) (t1 - t0);
++    o->t_pack0 = t1;
++    return true;
++}
++
++static const uint8_t * ggml_hexagon_mmid_need(void * vctx) {
++    auto * o = (ggml_hexagon_mmid_offload *) vctx;
++    return o->op_gen ? o->gen_need.data() : nullptr;
++}
++
+ static bool ggml_hexagon_mmid_begin(void * vctx, const struct ggml_tensor * dst) {
+     auto * o = (ggml_hexagon_mmid_offload *) vctx;
++    o->op_gen = false;
++    if (dst->src[2]->ne[1] < (int64_t) o->min_tokens) {
++        return o->gen_budget > 0 && ggml_hexagon_mmid_gen_begin(o, dst);
++    }
+     const int64_t t0 = ggml_hexagon_mmid_now_us();
+     const ggml_tensor * src0 = dst->src[0], * src1 = dst->src[1], * ids = dst->src[2];
+     if (o->sess->last_error > HTP_STATUS_OK) {
+@@ -8064,12 +8273,27 @@ static bool ggml_hexagon_mmid_begin(void * vctx, const struct ggml_tensor * dst)
+ static void ggml_hexagon_mmid_pack(void * vctx, const char * const * experts, int ith, int nth) {
+     auto * o = (ggml_hexagon_mmid_offload *) vctx;
+     const ggml_tensor * src0 = o->src0;
+-    if (ith == 0) {
++    if (ith == 0 && !o->op_gen) {
+         // the expert cache's reads ended just before; begin to here is that wait
+         const int64_t now = ggml_hexagon_mmid_now_us();
+         o->us_reads += (uint64_t) (now - o->t_pack0);
+         o->t_pack0 = now;
+     }
++    if (o->op_gen) {
++        if (ith == 0) {
++            const int64_t now = ggml_hexagon_mmid_now_us();
++            o->us_gen_reads += (uint64_t) (now - o->t_pack0);
++            o->t_pack0 = now;
++        }
++        auto * g = o->gen_cur;
++        for (size_t u = (size_t) ith; u < o->units.size(); u += (size_t) nth) {
++            const int e  = o->units[u] / g->n_col_tiles;
++            const int ct = o->units[u] % g->n_col_tiles;
++            const uint8_t * src = experts ? (const uint8_t *) experts[e] : (const uint8_t *) src0->data + (size_t) e * src0->nb[2];
++            repack_iq_col_tile(src0->type, g->pool->base + (size_t) o->gen_slot[(size_t) e] * g->matrix_size, src, src0->ne[0], src0->ne[1], ct);
++        }
++        return;
++    }
+     for (size_t u = (size_t) ith; u < o->units.size(); u += (size_t) nth) {
+         const int e  = o->units[u] / o->n_col_tiles;
+         const int ct = o->units[u] % o->n_col_tiles;
+@@ -8080,6 +8304,27 @@ static void ggml_hexagon_mmid_pack(void * vctx, const char * const * experts, in
+ 
+ static bool ggml_hexagon_mmid_run(void * vctx) {
+     auto * o = (ggml_hexagon_mmid_offload *) vctx;
++    if (o->op_gen) {
++        auto * g = o->gen_cur;
++        const int64_t t1 = ggml_hexagon_mmid_now_us();
++        o->us_gen_pack += (uint64_t) (t1 - o->t_pack0);
++        ggml_status st = ggml_backend_graph_compute(o->be, g->gf);
++        ggml_backend_synchronize(o->be);
++        if (st != GGML_STATUS_SUCCESS || o->sess->last_error > HTP_STATUS_OK) {
++            // the slots this op packed into hold what it packed; only the NPU is in doubt: writing goes back to the CPU
++            o->gen_failed = true;
++            o->n_failed++;
++            GGML_LOG_ERROR("ggml-hex: npu writing: the NPU failed (status %d, error %d); writing is on the CPU from now on\n",
++                           (int) st, (int) o->sess->last_error);
++            ggml_hexagon_mmid_write_stats(o);
++            return false;
++        }
++        // the real tokens' rows; the padding's are dropped
++        memcpy(o->dst->data, g->out->data, (size_t) g->out->nb[2] * (size_t) o->gen_tokens);
++        o->us_gen_run += (uint64_t) (ggml_hexagon_mmid_now_us() - t1);
++        if ((o->gen_ops & 63) == 0) ggml_hexagon_mmid_write_stats(o);
++        return true;
++    }
+     const int64_t t1 = ggml_hexagon_mmid_now_us();
+     o->us_pack += (uint64_t) (t1 - o->t_pack0);
+     ggml_status st = ggml_backend_graph_compute(o->be, o->gf);
+@@ -8104,11 +8349,15 @@ static void * ggml_backend_hexagon_mmid_offload_new(ggml_backend_t be, struct gg
+     o->be   = be;
+     o->sess = static_cast<ggml_hexagon_session *>(be->context);
+     if (const char * p = getenv("LLAMA_NPU_PROMPT_STATS_FILE")) o->stats_path = p;
++    if (const char * p = getenv("LLAMA_NPU_GEN_EXPERTS_MB")) o->gen_budget = (size_t) std::max(0, atoi(p)) << 20;
++    o->min_tokens   = min_tokens;
+     out->ctx        = o;
+     out->min_tokens = min_tokens;
+     out->begin      = ggml_hexagon_mmid_begin;
+     out->pack       = ggml_hexagon_mmid_pack;
+     out->run        = ggml_hexagon_mmid_run;
++    out->decode     = o->gen_budget > 0;
++    out->need       = ggml_hexagon_mmid_need;
+     return o;
+ }
+ 
+@@ -8118,6 +8367,14 @@ static void ggml_backend_hexagon_mmid_offload_free(void * vctx) {
+     if (o->ctx)  ggml_free(o->ctx);
+     if (o->wbuf) ggml_backend_buffer_free(o->wbuf);
+     if (o->abuf) ggml_backend_buffer_free(o->abuf);
++    for (auto * g : o->gen_graphs) {
++        if (g->ctx)  ggml_free(g->ctx);
++        if (g->abuf) ggml_backend_buffer_free(g->abuf);
++        delete g;
++    }
++    for (auto & p : o->gen_pools) {
++        if (p.second.buf) ggml_backend_buffer_free(p.second.buf);
++    }
+     delete o;
+ }
+ 
+@@ -8125,12 +8382,24 @@ static void ggml_backend_hexagon_mmid_offload_free(void * vctx) {
+ static void ggml_backend_hexagon_mmid_offload_stats(void * vctx, char * buf, size_t n) {
+     auto * o = (ggml_hexagon_mmid_offload *) vctx;
+     if (!o || !buf || n == 0) return;
+-    snprintf(buf, n, "%llu ops on the NPU (declined %llu, failed %llu) · %llu experts packed (%.2f GB) · "
++    int len = snprintf(buf, n, "%llu ops on the NPU (declined %llu, failed %llu) · %llu experts packed (%.2f GB) · "
+              "begin %.0f ms, expert reads %.0f ms, pack %.0f ms, NPU %.0f ms%s%s",
+              (unsigned long long) o->n_ops, (unsigned long long) o->n_declined, (unsigned long long) o->n_failed,
+              (unsigned long long) o->n_experts, o->bytes_packed / 1e9, o->us_begin / 1e3, o->us_reads / 1e3,
+              o->us_pack / 1e3, o->us_run / 1e3,
+              o->last_decline ? " · last declined: " : "", o->last_decline ? o->last_decline : "");
++    if (o->gen_budget > 0 && len > 0 && (size_t) len < n) {
++        size_t slots = 0;
++        for (auto & p : o->gen_pools) slots += (size_t) p.second.pool.n_slots;
++        snprintf(buf + len, n - (size_t) len,
++                 " || writing: %llu ops on the NPU (declined %llu)%s · pool %zu experts · %llu already packed, %llu packed now · "
++                 "begin %.0f ms, expert reads %.0f ms, pack %.0f ms, NPU %.0f ms%s%s",
++                 (unsigned long long) o->gen_ops, (unsigned long long) o->gen_declined,
++                 o->gen_failed ? " (off: see the native log)" : !o->gen_planned ? " (sizing the pool)" : "", slots,
++                 (unsigned long long) o->gen_hits, (unsigned long long) o->gen_misses,
++                 o->us_gen_begin / 1e3, o->us_gen_reads / 1e3, o->us_gen_pack / 1e3, o->us_gen_run / 1e3,
++                 o->gen_last_decline ? " · last declined: " : "", o->gen_last_decline ? o->gen_last_decline : "");
++    }
+ }
+ 
+ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {

@@ -1,0 +1,107 @@
+NPU writing: single-token (and up to 8-token) MUL_MAT_IDs of IQ2/IQ3 experts on the NPU through a pool of
+packed experts kept between tokens (LLAMA_NPU_GEN_EXPERTS_MB), sized after the first written token by the
+bytes each packed size takes; an op packs only the experts it misses, its ids rewritten to pool slots and its
+tokens padded to 8 rows for HMX. ggml-cpu offers small batches when the offload asks (decode), reads only the
+experts the offload lacks (need), and its other threads sleep while the NPU computes. Named zzzzzz-npugen to
+apply after the zzzzz-pwm patches of the same files.
+
+diff --git a/ggml/src/ggml-hexagon/mmid-host.h b/ggml/src/ggml-hexagon/mmid-host.h
+index c1a7890..70cbc91 100644
+--- a/ggml/src/ggml-hexagon/mmid-host.h
++++ b/ggml/src/ggml-hexagon/mmid-host.h
+@@ -129,3 +129,95 @@ static inline void repack_iq_col_tile(enum ggml_type type, uint8_t * dst, const
+         repack_iq_tile(type, dst + ((size_t) ct * n_k_tiles + kt) * tile_size, blk, kt % 8);
+     }
+ }
++
++// ** Writing on the NPU: a pool of packed experts that outlives the op (LLAMA_NPU_GEN_EXPERTS_MB).
++//
++// A written token uses 8 experts per layer; packing them for every op would cost the CPU more than computing
++// them. The pool keeps packed experts in slots of one shared buffer per packed size (an IQ2 matrix packs to
++// 512 KiB, IQ3 to 768 KiB), least recently used out first, so an op packs only the experts it misses and the
++// NPU reads every expert of the op from the pool, by slot (the op's ids are rewritten to slots).
++//
++// Pure bookkeeping: no NPU, no memory of its own; the slots' bytes are the caller's.
++#include <unordered_map>
++
++struct hex_expert_pool {
++    size_t   slot_size = 0;
++    int      n_slots   = 0;
++    uint64_t clock     = 0;
++    std::vector<const void *> owner;    // per slot: the expert matrix tensor it holds an expert of, or NULL
++    std::vector<int>          expert;   // per slot: which expert
++    std::vector<uint64_t>     used;     // per slot: when last used (pool clock)
++    std::vector<uint64_t>     op;       // per slot: the op it was last claimed for, never evicted within it
++    std::unordered_map<const void *, std::vector<int>> where;  // tensor -> slot of each expert, -1 when not held
++    uint64_t hits = 0, misses = 0;
++
++    void init(size_t slot_bytes, int slots) {
++        slot_size = slot_bytes;
++        n_slots   = slots;
++        owner.assign((size_t) slots, nullptr);
++        expert.assign((size_t) slots, -1);
++        used.assign((size_t) slots, 0);
++        op.assign((size_t) slots, 0);
++        where.clear();
++    }
++
++    // The slot for expert e of `tensor` (n_as experts) in op `op_id` (> 0, rising), and whether it must be packed
++    // (a miss). -1 when every slot is taken by this op (the pool is smaller than one op).
++    int claim(const void * tensor, int n_as, int e, uint64_t op_id, bool * miss) {
++        auto & w = where[tensor];
++        if (w.empty()) w.assign((size_t) n_as, -1);
++        ++clock;
++        int s = w[(size_t) e];
++        if (s >= 0) {
++            used[(size_t) s] = clock;
++            op[(size_t) s]   = op_id;
++            hits++;
++            *miss = false;
++            return s;
++        }
++        // least recently used slot not claimed by this op; an empty one first
++        int best = -1;
++        for (int i = 0; i < n_slots; i++) {
++            if (op[(size_t) i] == op_id) continue;
++            if (!owner[(size_t) i]) { best = i; break; }
++            if (best < 0 || used[(size_t) i] < used[(size_t) best]) best = i;
++        }
++        if (best < 0) return -1;
++        if (owner[(size_t) best]) where[owner[(size_t) best]][(size_t) expert[(size_t) best]] = -1;
++        owner[(size_t) best]  = tensor;
++        expert[(size_t) best] = e;
++        used[(size_t) best]   = clock;
++        op[(size_t) best]     = op_id;
++        w[(size_t) e]         = best;
++        misses++;
++        *miss = true;
++        return best;
++    }
++
++    // Undo a claim whose packing did not happen (the op went back to the CPU): the slot holds nothing usable.
++    void drop(int s) {
++        if (s < 0 || s >= n_slots || !owner[(size_t) s]) return;
++        where[owner[(size_t) s]][(size_t) expert[(size_t) s]] = -1;
++        owner[(size_t) s]  = nullptr;
++        expert[(size_t) s] = -1;
++        used[(size_t) s]   = 0;
++    }
++};
++
++// Slots per packed size from a byte budget, in proportion to the bytes each size takes in one pass of the model
++// (bytes_per_size: packed size -> sum of the packed sizes of every expert matrix of that size). At least
++// min_slots of each, or none when the budget cannot give them that.
++static inline std::vector<std::pair<size_t, int>> hex_pool_plan(const std::vector<std::pair<size_t, size_t>> & bytes_per_size,
++                                                                 size_t budget, int min_slots) {
++    std::vector<std::pair<size_t, int>> out;
++    size_t total = 0;
++    for (auto & b : bytes_per_size) total += b.second;
++    if (total == 0) return out;
++    for (auto & b : bytes_per_size) {
++        const double share = (double) b.second / (double) total;
++        const int slots = (int) ((double) budget * share / (double) b.first);
++        if (slots < min_slots) return {};
++        out.push_back({ b.first, slots });
++    }
++    return out;
++}

@@ -1,0 +1,118 @@
+NPU writing: single-token (and up to 8-token) MUL_MAT_IDs of IQ2/IQ3 experts on the NPU through a pool of
+packed experts kept between tokens (LLAMA_NPU_GEN_EXPERTS_MB), sized after the first written token by the
+bytes each packed size takes; an op packs only the experts it misses, its ids rewritten to pool slots and its
+tokens padded to 8 rows for HMX. ggml-cpu offers small batches when the offload asks (decode), reads only the
+experts the offload lacks (need), and its other threads sleep while the NPU computes. Named zzzzzz-npugen to
+apply after the zzzzz-pwm patches of the same files.
+
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index ab08067..cb5475c 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2627,6 +2627,39 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
+ }
+ 
+ static struct ggml_cpu_mmid_offload g_mmid_offload;
++
++// ggml_barrier for a wait on another processor (the NPU computing an offloaded op): after a short spin, the
++// waiting threads sleep in 20 us steps instead of keeping their cores busy.
++static void ggml_barrier_resting(struct ggml_threadpool * tp) {
++#ifdef GGML_USE_OPENMP
++    ggml_barrier(tp);
++#else
++    int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
++    if (n_threads == 1) {
++        return;
++    }
++    int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
++    int n_barrier = atomic_fetch_add_explicit(&tp->n_barrier, 1, memory_order_seq_cst);
++    if (n_barrier == (n_threads - 1)) {
++        atomic_store_explicit(&tp->n_barrier, 0, memory_order_relaxed);
++        atomic_fetch_add_explicit(&tp->n_barrier_passed, 1, memory_order_seq_cst);
++        return;
++    }
++    for (int spins = 0; atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed; spins++) {
++        if (spins < 256) {
++            ggml_thread_cpu_relax();
++        } else {
++#if defined(_WIN32)
++            Sleep(0);
++#else
++            struct timespec ts = { 0, 20000 };
++            nanosleep(&ts, NULL);
++#endif
++        }
++    }
++    atomic_fetch_add_explicit(&tp->n_barrier_passed, 0, memory_order_seq_cst);
++#endif
++}
+ static volatile bool g_mmid_offload_go;
+ 
+ // Duty cycle (ggml_cpu_set_duty_cycle). Thread 0 decides, before a node's closing barrier, whether the
+@@ -2714,13 +2747,15 @@ static void ggml_compute_forward_mul_mat_id(
+     // a prompt batch: another backend may take it (ggml_cpu_set_mmid_offload). It is handed over below, once the
+     // expert cache has the batch's experts in memory, and this op's threads pack them for it.
+     bool offload = false;
+-    if (g_mmid_offload.begin && ids->ne[1] >= g_mmid_offload.min_tokens) {
++    if (g_mmid_offload.begin && (ids->ne[1] >= g_mmid_offload.min_tokens || g_mmid_offload.decode)) {
+         if (ith == 0) {
+             g_mmid_offload_go = g_mmid_offload.begin(g_mmid_offload.ctx, dst);
+         }
+         ggml_barrier(params->threadpool);
+         offload = g_mmid_offload_go;
+     }
++    // the experts the CPU must still read for the offload (the others it holds packed), NULL: all
++    const uint8_t * need_mask = offload && g_mmid_offload.need ? g_mmid_offload.need(g_mmid_offload.ctx) : NULL;
+ 
+     const enum ggml_type type = src0->type;
+ 
+@@ -2832,7 +2867,14 @@ static void ggml_compute_forward_mul_mat_id(
+         expert_ptrs[0] = NULL;
+ #ifdef GGML_EXPERT_CACHE
+         const uint64_t t0 = g_ec_timing ? ggml_ec_now() : 0;
+-        if (!iqp && ggml_ec_prepare(src0, src1, matrix_row_counts, ids->ne[1], expert_ptrs + 1)) {
++        // with the offload holding some experts already packed, only the others are read
++        int64_t need_counts[512];
++        const int64_t * counts = matrix_row_counts;
++        if (need_mask && n_as <= 512) {
++            for (int e = 0; e < n_as; e++) need_counts[e] = need_mask[e] ? matrix_row_counts[e] : 0;
++            counts = need_counts;
++        }
++        if (!iqp && ggml_ec_prepare(src0, src1, counts, ids->ne[1], expert_ptrs + 1)) {
+             expert_ptrs[0] = (const char *) src0->data;
+         }
+         if (g_ec_timing) {
+@@ -2871,11 +2913,31 @@ static void ggml_compute_forward_mul_mat_id(
+         if (ith == 0) {
+             g_mmid_offload_go = g_mmid_offload.run(g_mmid_offload.ctx);
+         }
+-        ggml_barrier(params->threadpool);
++        // the NPU computes meanwhile: the other threads sleep rather than spin
++        ggml_barrier_resting(params->threadpool);
+         if (g_mmid_offload_go) {
+             return;
+         }
+-        // the NPU failed: the CPU computes this op (and the offload declines from now on)
++        // the NPU failed: the CPU computes this op (and the offload declines from now on), with every expert it
++        // uses in memory, the ones the offload held packed too
++#ifdef GGML_EXPERT_CACHE
++        if (need_mask) {
++            if (ith == 0) {
++                expert_ptrs[0] = NULL;
++                if (ggml_ec_prepare(src0, src1, matrix_row_counts, ids->ne[1], expert_ptrs + 1)) {
++                    expert_ptrs[0] = (const char *) src0->data;
++                }
++            }
++            ggml_barrier(params->threadpool);
++            if (expert_ptrs[0] && (g_ec_n_reads > 0 || g_ec_n_waits > 0)) {
++                ggml_ec_run_reads(ith, nth);
++                if (ith == 0 && g_ec_n_waits > 0) {
++                    ggml_ec_wait_prefetched();
++                }
++                ggml_barrier(params->threadpool);
++            }
++        }
++#endif
+     }
+ 
+     for (int cur_a = 0; cur_a < n_as; ++cur_a) {

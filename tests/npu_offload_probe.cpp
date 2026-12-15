@@ -75,22 +75,71 @@ struct Mock {
     std::vector<uint8_t> w;   // packed tiles, one matrix per expert
     size_t matrix_size = 0;
     int n_col_tiles = 0;
+
+    // writing (NPU_GEN=slots): single tokens go through a pool of packed experts, as the phone's decode path
+    bool decode = false;
+    bool op_decode = false;
+    int pool_slots = 0;
+    std::map<size_t, hex_expert_pool> pools;           // by packed matrix size
+    std::map<size_t, std::vector<uint8_t>> pool_mem;
+    hex_expert_pool * pool = nullptr;
+    uint8_t * pool_base = nullptr;
+    uint64_t op_id = 0;
+    std::vector<int32_t> slot_of;                      // expert -> slot for this op
+    std::vector<uint8_t> need;                         // expert -> must be read and packed
+    long decode_ops = 0, decode_misses = 0, decode_hits = 0;
+    int fail_every = 0;     // NPU_FAIL_EVERY=n: every nth written op fails at run, as a crashed NPU would
+    long failed = 0;
 };
 
 bool mock_begin(void * vctx, const ggml_tensor * dst) {
     auto * m = (Mock *) vctx;
+    const ggml_tensor * src0 = dst->src[0], * ids = dst->src[2];
+    m->op_decode = ids->ne[1] < 32;
+    if (m->op_decode && !m->decode) return false;
     if (const char * why = hex_mmid_reject_reason(dst)) {
         m->declined++;
         m->reasons[why]++;
         return false;
     }
-    const ggml_tensor * src0 = dst->src[0], * ids = dst->src[2];
     m->dst = dst;
     m->ids.resize((size_t) (ids->ne[0] * ids->ne[1]));
     hex_mmid_copy_ids(ids, m->ids.data());
     hex_mmid_used_experts(m->ids.data(), (int64_t) m->ids.size(), (int) src0->ne[2], m->used);
     m->n_col_tiles = (int) ((src0->ne[1] + 31) / 32);
     m->matrix_size = (size_t) m->n_col_tiles * (size_t) (src0->ne[0] / 32) * hex_iq_tile_size(src0->type);
+    if (m->op_decode) {
+        // a slot per used expert: the hits are packed already, the misses are read and packed into theirs
+        auto & pool = m->pools[m->matrix_size];
+        if (pool.n_slots == 0) {
+            pool.init(m->matrix_size, m->pool_slots);
+            m->pool_mem[m->matrix_size].assign(m->matrix_size * (size_t) m->pool_slots, 0);
+        }
+        m->pool = &pool;
+        m->pool_base = m->pool_mem[m->matrix_size].data();
+        const int n_as = (int) src0->ne[2];
+        m->slot_of.assign((size_t) n_as, -1);
+        m->need.assign((size_t) n_as, 0);
+        m->units.clear();
+        m->op_id++;
+        for (int e = 0; e < n_as; e++) {
+            if (!m->used[e]) continue;
+            bool miss = false;
+            const int slot = pool.claim(src0, n_as, e, m->op_id, &miss);
+            if (slot < 0) { m->declined++; m->reasons["pool smaller than one op"]++; return false; }
+            m->slot_of[e] = slot;
+            if (miss) {
+                m->need[e] = 1;
+                m->decode_misses++;
+                for (int ct = 0; ct < m->n_col_tiles; ct++) m->units.push_back(e * m->n_col_tiles + ct);
+            } else {
+                m->decode_hits++;
+            }
+        }
+        m->decode_ops++;
+        m->taken++;
+        return true;
+    }
     m->w.resize(m->matrix_size * (size_t) src0->ne[2]);
     m->units.clear();
     for (int e = 0; e < (int) src0->ne[2]; e++) {
@@ -99,6 +148,16 @@ bool mock_begin(void * vctx, const ggml_tensor * dst) {
     }
     m->taken++;
     return true;
+}
+
+const uint8_t * mock_need(void * vctx) {
+    auto * m = (Mock *) vctx;
+    return m->op_decode ? m->need.data() : nullptr;
+}
+
+// Where expert e's packed matrix is for the op in flight: its pool slot when writing, else its place in w.
+uint8_t * mock_packed(Mock & m, int e) {
+    return m.op_decode ? m.pool_base + (size_t) m.slot_of[e] * m.matrix_size : m.w.data() + (size_t) e * m.matrix_size;
 }
 
 void mock_pack(void * vctx, const char * const * experts, int ith, int nth) {
@@ -110,19 +169,19 @@ void mock_pack(void * vctx, const char * const * experts, int ith, int nth) {
     for (size_t u = (size_t) ith; u < m->units.size(); u += (size_t) nth) {
         const int e = m->units[u] / m->n_col_tiles, ct = m->units[u] % m->n_col_tiles;
         const uint8_t * src = experts ? (const uint8_t *) experts[e] : (const uint8_t *) src0->data + (size_t) e * src0->nb[2];
-        repack_iq_col_tile(src0->type, m->w.data() + (size_t) e * m->matrix_size, src, src0->ne[0], src0->ne[1], ct);
+        repack_iq_col_tile(src0->type, mock_packed(*m, e), src, src0->ne[0], src0->ne[1], ct);
     }
 }
 
 // The expert's weights as HMX sees them: [ne1][ne0], fp16 values.
-void decode_expert(const Mock & m, enum ggml_type type, int e, int64_t ne0, int64_t ne1, std::vector<float> & W) {
+void decode_expert(Mock & m, enum ggml_type type, int e, int64_t ne0, int64_t ne1, std::vector<float> & W) {
     const int n_k_tiles = (int) (ne0 / 32);
     const size_t ts = hex_iq_tile_size(type);
     W.assign((size_t) (ne0 * ne1), 0.0f);
     float t[32][32];
     for (int ct = 0; ct < m.n_col_tiles; ct++) {
         for (int kt = 0; kt < n_k_tiles; kt++) {
-            decode_tile(type, m.w.data() + (size_t) e * m.matrix_size + ((size_t) ct * n_k_tiles + kt) * ts, t);
+            decode_tile(type, mock_packed(m, e) + ((size_t) ct * n_k_tiles + kt) * ts, t);
             for (int r = 0; r < 32; r++) {
                 const int64_t row = (int64_t) ct * 32 + r;
                 if (row >= ne1) continue;
@@ -134,6 +193,11 @@ void decode_expert(const Mock & m, enum ggml_type type, int e, int64_t ne0, int6
 
 bool mock_run(void * vctx) {
     auto * m = (Mock *) vctx;
+    if (m->op_decode && m->fail_every > 0 && m->decode_ops % m->fail_every == 0) {
+        // what failed was the NPU; the slots it packed stay valid
+        m->failed++;
+        return false;
+    }
     const ggml_tensor * dst = m->dst, * src0 = dst->src[0], * src1 = dst->src[1], * ids = dst->src[2];
     const int64_t ne0 = src0->ne[0], ne1 = src0->ne[1], n_as = src0->ne[2];
     const int64_t n_used = ids->ne[0], n_tok = ids->ne[1];
@@ -190,9 +254,10 @@ bool mock_run(void * vctx) {
     return true;
 }
 
-struct Run { std::vector<float> logits; std::string text; };
+struct Run { std::vector<float> logits; std::string text; std::vector<llama_token> tokens; int agree = 0, steps = 0; };
 
-Run run(llama_model * model, const std::vector<llama_token> & prompt, int n_threads, int n_gen) {
+// With `forced`, the written tokens are those (another run's) and the run counts how often its own top token agrees.
+Run run(llama_model * model, const std::vector<llama_token> & prompt, int n_threads, int n_gen, const std::vector<llama_token> * forced = nullptr) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = 2048; cp.n_batch = 512; cp.n_ubatch = 512;
     cp.n_threads = n_threads; cp.n_threads_batch = n_threads;
@@ -207,6 +272,13 @@ Run run(llama_model * model, const std::vector<llama_token> & prompt, int n_thre
     out.logits.assign(lg, lg + nv);
     llama_token tok = (llama_token) (std::max_element(out.logits.begin(), out.logits.end()) - out.logits.begin());
     for (int i = 0; i < n_gen; i++) {
+        if (forced) {
+            if (i >= (int) forced->size()) break;
+            out.steps++;
+            if (tok == (*forced)[(size_t) i]) out.agree++;
+            tok = (*forced)[(size_t) i];
+        }
+        out.tokens.push_back(tok);
         char piece[256];
         const int n = llama_token_to_piece(vocab, tok, piece, sizeof(piece), 0, false);
         if (n > 0) out.text.append(piece, (size_t) n);
@@ -250,9 +322,23 @@ int main(int argc, char ** argv) {
     ggml_cpu_mmid_offload off = {};
     off.ctx = &mock; off.min_tokens = 32;
     off.begin = mock_begin; off.pack = mock_pack; off.run = mock_run;
+    // NPU_GEN=<slots>: written tokens through the pool of packed experts too (few slots: evictions)
+    if (const char * g = std::getenv("NPU_GEN")) {
+        mock.decode = true;
+        mock.pool_slots = std::max(1, std::atoi(g));
+        off.decode = true;
+        off.need = mock_need;
+        if (const char * f = std::getenv("NPU_FAIL_EVERY")) mock.fail_every = std::atoi(f);
+    }
     ggml_cpu_set_mmid_offload(&off);
-    Run npu = run(model, prompt, n_threads, 24);
+    Run npu = run(model, prompt, n_threads, 24, &cpu.tokens);
     ggml_cpu_set_mmid_offload(nullptr);
+    if (mock.failed) std::printf("failed on the NPU (computed by the CPU instead): %ld written ops\n", mock.failed);
+    if (mock.decode) {
+        std::printf("writing: %ld ops through the pool (%d slots per packed size), %ld experts packed again, %ld already packed (%.0f%% hits)\n",
+                    mock.decode_ops, mock.pool_slots, mock.decode_misses, mock.decode_hits,
+                    100.0 * (double) mock.decode_hits / std::max(1L, mock.decode_hits + mock.decode_misses));
+    }
 
     std::printf("offload: %ld ops taken, %ld declined; experts packed from the expert cache in %ld, from the file in %ld\n",
                 mock.taken.load(), mock.declined.load(), mock.from_cache.load(), mock.from_file.load());
@@ -269,7 +355,10 @@ int main(int argc, char ** argv) {
     const long top_npu = (long) (std::max_element(npu.logits.begin(), npu.logits.end()) - npu.logits.begin());
     std::printf("logits: top token %ld (CPU) / %ld (offload), largest difference %.3f\n", top_cpu, top_npu, dmax);
     std::printf("CPU:     %s\noffload: %s\n", cpu.text.c_str(), npu.text.c_str());
-    const bool ok = mock.taken > 0 && mock.tiles_bad == 0 && top_cpu == top_npu;
+    std::printf("written tokens: the offload's top token agrees with the CPU's at %d of %d steps (fed the CPU's tokens)\n",
+                npu.agree, npu.steps);
+    const bool ok = mock.taken > 0 && mock.tiles_bad == 0 && top_cpu == top_npu && npu.agree * 10 >= npu.steps * 9 &&
+                    (!mock.decode || (mock.decode_ops > 0 && mock.decode_hits > 0));
     std::printf("RESULT %s\n", ok ? "PASS" : "FAIL");
     llama_model_free(model);
     return ok ? 0 : 1;
