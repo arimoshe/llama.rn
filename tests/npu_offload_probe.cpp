@@ -86,8 +86,12 @@ struct Mock {
     uint8_t * pool_base = nullptr;
     uint64_t op_id = 0;
     std::vector<int32_t> slot_of;                      // expert -> slot for this op
-    std::vector<uint8_t> need;                         // expert -> must be read and packed
-    long decode_ops = 0, decode_misses = 0, decode_hits = 0;
+    std::vector<uint8_t> need;                         // expert -> must be read (to pack, or for the CPU)
+    std::vector<uint8_t> cpu;                          // expert -> the CPU computes it (NPU_GEN_ADMIT >= 0)
+    int n_cpu = 0;
+    int admit = -1;                                    // NPU_GEN_ADMIT: packs per op; < 0 every miss at once
+    std::map<std::pair<const void *, int>, int> missed;
+    long decode_ops = 0, decode_misses = 0, decode_hits = 0, decode_on_cpu = 0, decode_cpu_ops = 0;
     int fail_every = 0;     // NPU_FAIL_EVERY=n: every nth written op fails at run, as a crashed NPU would
     long failed = 0;
 };
@@ -120,22 +124,42 @@ bool mock_begin(void * vctx, const ggml_tensor * dst) {
         const int n_as = (int) src0->ne[2];
         m->slot_of.assign((size_t) n_as, -1);
         m->need.assign((size_t) n_as, 0);
+        m->cpu.assign((size_t) n_as, 0);
+        m->n_cpu = 0;
         m->units.clear();
         m->op_id++;
+        int n_npu = 0, admit_left = m->admit;
         for (int e = 0; e < n_as; e++) {
             if (!m->used[e]) continue;
-            bool miss = false;
-            const int slot = pool.claim(src0, n_as, e, m->op_id, &miss);
-            if (slot < 0) { m->declined++; m->reasons["pool smaller than one op"]++; return false; }
-            m->slot_of[e] = slot;
-            if (miss) {
-                m->need[e] = 1;
-                m->decode_misses++;
-                for (int ct = 0; ct < m->n_col_tiles; ct++) m->units.push_back(e * m->n_col_tiles + ct);
-            } else {
+            int slot = pool.find(src0, e);
+            if (slot >= 0) {
+                pool.touch(slot, m->op_id);
+                m->slot_of[e] = slot;
                 m->decode_hits++;
+                n_npu++;
+                continue;
             }
+            const int missed = ++m->missed[{ src0, e }];
+            if (m->admit < 0 || (admit_left > 0 && missed >= 2)) {
+                bool miss = false;
+                slot = pool.claim(src0, n_as, e, m->op_id, &miss);
+                if (slot >= 0) {
+                    admit_left--;
+                    m->slot_of[e] = slot;
+                    m->need[e] = 1;
+                    m->decode_misses++;
+                    n_npu++;
+                    for (int ct = 0; ct < m->n_col_tiles; ct++) m->units.push_back(e * m->n_col_tiles + ct);
+                    continue;
+                }
+                if (m->admit < 0) { m->declined++; m->reasons["pool smaller than one op"]++; return false; }
+            }
+            m->cpu[e] = 1;
+            m->need[e] = 1;
+            m->n_cpu++;
         }
+        m->decode_on_cpu += m->n_cpu;
+        if (n_npu == 0) { m->decode_cpu_ops++; return false; }
         m->decode_ops++;
         m->taken++;
         return true;
@@ -153,6 +177,16 @@ bool mock_begin(void * vctx, const ggml_tensor * dst) {
 const uint8_t * mock_need(void * vctx) {
     auto * m = (Mock *) vctx;
     return m->op_decode ? m->need.data() : nullptr;
+}
+
+const uint8_t * mock_cpu(void * vctx) {
+    auto * m = (Mock *) vctx;
+    return m->op_decode && m->n_cpu > 0 ? m->cpu.data() : nullptr;
+}
+
+// Whether the offload computes expert e in the op in flight (not the CPU).
+static bool mock_npu_expert(const Mock & m, int e) {
+    return m.used[e] && !(m.op_decode && m.n_cpu > 0 && m.cpu[e]);
 }
 
 // Where expert e's packed matrix is for the op in flight: its pool slot when writing, else its place in w.
@@ -204,7 +238,7 @@ bool mock_run(void * vctx) {
 
     // tiles vs ggml's own dequantization, for the first expert this op uses
     int e0 = -1;
-    for (int e = 0; e < n_as && e0 < 0; e++) if (m->used[e]) e0 = e;
+    for (int e = 0; e < n_as && e0 < 0; e++) if (mock_npu_expert(*m, e)) e0 = e;
     std::vector<float> W;
     if (e0 >= 0) {
         decode_expert(*m, src0->type, e0, ne0, ne1, W);
@@ -228,12 +262,13 @@ bool mock_run(void * vctx) {
 
     // the multiply, as HMX does it: fp16 weights x fp16 activations, fp32 sums
     std::vector<std::vector<float>> Ws((size_t) n_as);
-    for (int e = 0; e < n_as; e++) if (m->used[e]) decode_expert(*m, src0->type, e, ne0, ne1, Ws[e]);
+    for (int e = 0; e < n_as; e++) if (mock_npu_expert(*m, e)) decode_expert(*m, src0->type, e, ne0, ne1, Ws[e]);
     auto work = [&](int ith) {
         std::vector<float> a((size_t) ne0);
         for (int64_t t = ith; t < n_tok; t += m->n_threads) {
             for (int64_t j = 0; j < n_used; j++) {
                 const int e = m->ids[(size_t) (t * n_used + j)];
+                if (!mock_npu_expert(*m, e)) continue;   // the CPU's row
                 const float * x = (const float *) ((const char *) src1->data + (j % src1->ne[1]) * src1->nb[1] + t * src1->nb[2]);
                 for (int64_t k = 0; k < ne0; k++) a[k] = f16r(x[k]);
                 float * y = (float *) ((char *) dst->data + j * dst->nb[1] + t * dst->nb[2]);
@@ -328,16 +363,20 @@ int main(int argc, char ** argv) {
         mock.pool_slots = std::max(1, std::atoi(g));
         off.decode = true;
         off.need = mock_need;
+        off.cpu  = mock_cpu;
         if (const char * f = std::getenv("NPU_FAIL_EVERY")) mock.fail_every = std::atoi(f);
+        if (const char * a = std::getenv("NPU_GEN_ADMIT")) mock.admit = std::atoi(a);
     }
     ggml_cpu_set_mmid_offload(&off);
     Run npu = run(model, prompt, n_threads, 24, &cpu.tokens);
     ggml_cpu_set_mmid_offload(nullptr);
     if (mock.failed) std::printf("failed on the NPU (computed by the CPU instead): %ld written ops\n", mock.failed);
     if (mock.decode) {
-        std::printf("writing: %ld ops through the pool (%d slots per packed size), %ld experts packed again, %ld already packed (%.0f%% hits)\n",
+        std::printf("writing: %ld ops through the pool (%d slots per packed size), %ld experts packed again, %ld already packed (%.0f%% hits), "
+                    "%ld computed on the CPU (%ld ops all on the CPU)\n",
                     mock.decode_ops, mock.pool_slots, mock.decode_misses, mock.decode_hits,
-                    100.0 * (double) mock.decode_hits / std::max(1L, mock.decode_hits + mock.decode_misses));
+                    100.0 * (double) mock.decode_hits / std::max(1L, mock.decode_hits + mock.decode_misses + mock.decode_on_cpu),
+                    mock.decode_on_cpu, mock.decode_cpu_ops);
     }
 
     std::printf("offload: %ld ops taken, %ld declined; experts packed from the expert cache in %ld, from the file in %ld\n",

@@ -1687,12 +1687,21 @@ static void ggml_ec_willneed(const void * p, size_t n) {
     madvise((void *) beg, end - beg, MADV_WILLNEED);
 }
 
+// LLAMA_EXPERT_CACHE_MB=0: the experts still streamed (each op reads exactly its experts, with pread), but
+// nothing is kept: every read goes into a buffer freed at the next op. For a backend that keeps its own copies
+// (the NPU's pool of packed experts), so the memory is its.
+static bool g_ec_keep_none = false;
+
 static size_t ggml_ec_budget(void) {
     const char * env = getenv("LLAMA_EXPERT_CACHE_MB");
     if (!env) {
         return 0;
     }
     long long mb = atoll(env);
+    g_ec_keep_none = mb <= 0 && env[0] == '0';
+    if (g_ec_keep_none) {
+        return 1;
+    }
     return mb > 0 ? (size_t) mb * 1024 * 1024 : 0;
 }
 
@@ -2480,7 +2489,7 @@ static bool ggml_ec_prepare(const struct ggml_tensor * src0, const struct ggml_t
                     sched_yield();
                 }
             }
-        } else if (passthrough && g_ec.used + t->slice > g_ec.budget) {
+        } else if ((passthrough || g_ec_keep_none) && g_ec.used + t->slice > g_ec.budget) {
             // no room without evicting: read this once, into a buffer
             // freed at the next op (or straight from the mapping)
             g_ec_passthrough++;
@@ -2731,6 +2740,101 @@ void ggml_cpu_set_mmid_offload(const struct ggml_cpu_mmid_offload * offload) {
     }
 }
 
+// The CPU's share of a mul_mat_id: every expert the op uses, or with `mask` only those whose byte equals `want`
+// (the others are computed elsewhere: their rows of dst are not touched).
+static void ggml_mmid_compute_experts(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst,
+        const int64_t * matrix_row_counts,
+        struct mmid_row_mapping * matrix_rows,
+        char (*atomic_current_chunk)[CACHE_LINE_SIZE],
+        const char ** expert_ptrs,
+        bool iqp,
+        char * iqp_panels,
+        const uint8_t * mask,
+        uint8_t want) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * ids = dst->src[2];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int n_as = ne02;
+
+    const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
+    const bool src1_cont = ggml_is_contiguous(src1);
+
+    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+        const int64_t cne1 = matrix_row_counts[cur_a];
+
+        if (cne1 == 0 || (mask && mask[cur_a] != want)) {
+            continue;
+        }
+
+        if (iqp && ggml_cpu_iqp_mul_mat_id_min_batch(cne1)) {
+            ggml_compute_forward_mul_mat_id_iqp(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0),
+                                                iqp_panels);
+
+            continue;
+        }
+
+        const char * src0_cur = expert_ptrs[0] ? expert_ptrs[1 + cur_a] : (const char *) src0->data + cur_a * nb02;
+        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+
+        const int64_t nr0 = ne01;
+        const int64_t nr1 = cne1;
+
+        int chunk_size = 16;
+        if (nr0 == 1 || nr1 == 1) {
+            chunk_size = 64;
+        }
+
+        // disable for NUMA
+        const bool disable_chunking = ggml_is_numa();
+
+        int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
+        int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
+
+        if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
+            nchunk0 = nr0 > nr1 ? nth : 1;
+            nchunk1 = nr0 > nr1 ? 1 : nth;
+        }
+
+        const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
+        const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+
+        int current_chunk = ith;
+
+        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+
+        while (current_chunk < nchunk0 * nchunk1) {
+            const int64_t ith0 = current_chunk % nchunk0;
+            const int64_t ith1 = current_chunk / nchunk0;
+
+            const int64_t ir0_start = dr0 * ith0;
+            const int64_t ir0_end = MIN(ir0_start + dr0, nr0);
+
+            const int64_t ir1_start = dr1 * ith1;
+            const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
+
+            ggml_compute_forward_mul_mat_id_one_chunk(
+                dst, src0, src1, ids, cur_a,
+                ir0_start, ir0_end, ir1_start, ir1_end,
+                src0_cur, matrix_rows, row_size, src1_cont, wdata
+            );
+
+            if (nth >= nchunk0 * nchunk1) {
+                break;
+            }
+
+            current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
+        }
+    }
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -2756,6 +2860,8 @@ static void ggml_compute_forward_mul_mat_id(
     }
     // the experts the CPU must still read for the offload (the others it holds packed), NULL: all
     const uint8_t * need_mask = offload && g_mmid_offload.need ? g_mmid_offload.need(g_mmid_offload.ctx) : NULL;
+    // the experts the CPU computes itself while the offload computes the others, NULL: the offload does them all
+    const uint8_t * cpu_mask = offload && g_mmid_offload.cpu ? g_mmid_offload.cpu(g_mmid_offload.ctx) : NULL;
 
     const enum ggml_type type = src0->type;
 
@@ -2913,6 +3019,12 @@ static void ggml_compute_forward_mul_mat_id(
         if (ith == 0) {
             g_mmid_offload_go = g_mmid_offload.run(g_mmid_offload.ctx);
         }
+        if (cpu_mask) {
+            // the CPU's experts while the NPU computes its own: the other threads start at once, thread 0 joins
+            // once the NPU is done (the rows are disjoint)
+            ggml_mmid_compute_experts(params, dst, matrix_row_counts, matrix_rows, atomic_current_chunk, expert_ptrs,
+                                      iqp, iqp_panels, cpu_mask, 1);
+        }
         // the NPU computes meanwhile: the other threads sleep rather than spin
         ggml_barrier_resting(params->threadpool);
         if (g_mmid_offload_go) {
@@ -2938,75 +3050,16 @@ static void ggml_compute_forward_mul_mat_id(
             }
         }
 #endif
-    }
-
-    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-        const int64_t cne1 = matrix_row_counts[cur_a];
-
-        if (cne1 == 0) {
-            continue;
-        }
-
-        if (iqp && ggml_cpu_iqp_mul_mat_id_min_batch(cne1)) {
-            ggml_compute_forward_mul_mat_id_iqp(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0),
-                                                iqp_panels);
-
-            continue;
-        }
-
-        const char * src0_cur = expert_ptrs[0] ? expert_ptrs[1 + cur_a] : (const char *) src0->data + cur_a * nb02;
-        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-
-        const int64_t nr0 = ne01;
-        const int64_t nr1 = cne1;
-
-        int chunk_size = 16;
-        if (nr0 == 1 || nr1 == 1) {
-            chunk_size = 64;
-        }
-
-        // disable for NUMA
-        const bool disable_chunking = ggml_is_numa();
-
-        int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
-        int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
-
-        if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
-            nchunk0 = nr0 > nr1 ? nth : 1;
-            nchunk1 = nr0 > nr1 ? 1 : nth;
-        }
-
-        const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-        const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
-
-        int current_chunk = ith;
-
-        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
-
-        while (current_chunk < nchunk0 * nchunk1) {
-            const int64_t ith0 = current_chunk % nchunk0;
-            const int64_t ith1 = current_chunk / nchunk0;
-
-            const int64_t ir0_start = dr0 * ith0;
-            const int64_t ir0_end = MIN(ir0_start + dr0, nr0);
-
-            const int64_t ir1_start = dr1 * ith1;
-            const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
-
-            ggml_compute_forward_mul_mat_id_one_chunk(
-                dst, src0, src1, ids, cur_a,
-                ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
-            );
-
-            if (nth >= nchunk0 * nchunk1) {
-                break;
-            }
-
-            current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
+        if (cpu_mask) {
+            // the CPU's own experts are done: the NPU's are left
+            ggml_mmid_compute_experts(params, dst, matrix_row_counts, matrix_rows, atomic_current_chunk, expert_ptrs,
+                                      iqp, iqp_panels, cpu_mask, 0);
+            return;
         }
     }
+
+    ggml_mmid_compute_experts(params, dst, matrix_row_counts, matrix_rows, atomic_current_chunk, expert_ptrs, iqp, iqp_panels,
+                              NULL, 0);
 }
 
 /////////////////////////////////

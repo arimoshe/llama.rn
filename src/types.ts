@@ -200,6 +200,17 @@ export type NativeContextParams = {
    * keeps between tokens, so a written token packs only those it lacks. 0 (default): writing stays on the CPU.
    */
   npu_gen_experts_mb?: number
+  /**
+   * With npu_gen_experts_mb: experts in the pool run on the NPU, the missing ones on the CPU at the same time; an
+   * expert missing again is packed into the pool, at most this many per written op (default 1). -1: every miss is
+   * packed at once and the NPU computes all of an op (k2h.31's way).
+   */
+  npu_gen_admit?: number
+  /**
+   * With expert_cache_mb ignored: the experts still streamed from the file, but no expert cache (each op reads
+   * exactly its experts into buffers freed at the next op), for the NPU's pool to have the memory. No prefetch.
+   */
+  expert_cache_none?: boolean
 
   /**
    * Override model metadata at load (fork addition), keyed as in the GGUF.

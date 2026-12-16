@@ -169,6 +169,9 @@ extern "C" {
         // after a begin that took the op, the experts (n_as bytes, 1 = needed) the CPU must still read for pack,
         // or NULL for every expert the op uses (the offload keeps the others already packed)
         const uint8_t * (*need)(void * ctx);
+        // after a begin that took the op, the experts (n_as bytes, 1 = the CPU's) the CPU computes itself, while the
+        // offload's run computes the others; NULL: the offload computes them all. Optional (NULL callback: none).
+        const uint8_t * (*cpu)(void * ctx);
     };
     // NULL turns it off; the struct is copied
     GGML_BACKEND_API void ggml_cpu_set_mmid_offload(const struct ggml_cpu_mmid_offload * offload);

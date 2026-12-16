@@ -1,0 +1,20 @@
+NPU writing split: experts in the pool run on the NPU while the CPU computes the missing ones at the same
+time (cpu mask: ggml-cpu's threads other than the first compute the CPU's experts while the first waits on the
+NPU, then joins); an expert missing again is packed into the pool, LLAMA_NPU_GEN_ADMIT per op (default 1, -1:
+every miss at once). LLAMA_EXPERT_CACHE_MB=0 streams the experts with nothing kept (pass-through buffers
+freed at the next op). Named zzzzzzz-npusplit to apply after the zzzzzz-npugen patches of the same files.
+
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index a8da98b..24572e9 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -169,6 +169,9 @@ extern "C" {
+         // after a begin that took the op, the experts (n_as bytes, 1 = needed) the CPU must still read for pack,
+         // or NULL for every expert the op uses (the offload keeps the others already packed)
+         const uint8_t * (*need)(void * ctx);
++        // after a begin that took the op, the experts (n_as bytes, 1 = the CPU's) the CPU computes itself, while the
++        // offload's run computes the others; NULL: the offload computes them all. Optional (NULL callback: none).
++        const uint8_t * (*cpu)(void * ctx);
+     };
+     // NULL turns it off; the struct is copied
+     GGML_BACKEND_API void ggml_cpu_set_mmid_offload(const struct ggml_cpu_mmid_offload * offload);

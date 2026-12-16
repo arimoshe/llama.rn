@@ -362,14 +362,21 @@ static common_grammar makeGrammar(common_grammar_type type, std::string grammar)
         // load and on every expert op. Process-wide: a load without them
         // turns the cache off again.
         {
+            // expert_cache_none: streamed all the same, but nothing kept (each op reads exactly its experts into
+            // buffers freed at the next op; LLAMA_EXPERT_CACHE_MB=0), for the NPU's pool to have the memory
+            const bool expertCacheNone = getPropertyAsBool(params, "expert_cache_none", false);
             int expertCacheMb = getPropertyAsInt(params, "expert_cache_mb", 0);
-            if (expertCacheMb > 0) {
+            if (expertCacheNone) {
+                setenv("LLAMA_EXPERT_CACHE_MB", "0", 1);
+            } else if (expertCacheMb > 0) {
                 setenv("LLAMA_EXPERT_CACHE_MB", std::to_string(expertCacheMb).c_str(), 1);
             } else {
                 unsetenv("LLAMA_EXPERT_CACHE_MB");
             }
+            // the gates below: streamed at all
+            const bool streamed = expertCacheMb > 0 || expertCacheNone;
             int prefetch = getPropertyAsInt(params, "expert_prefetch_threads", 0);
-            if (expertCacheMb > 0 && prefetch > 0) {
+            if (expertCacheMb > 0 && !expertCacheNone && prefetch > 0) {
                 setenv("LLAMA_EXPERT_PREFETCH", std::to_string(prefetch).c_str(), 1);
             } else {
                 unsetenv("LLAMA_EXPERT_PREFETCH");
@@ -377,7 +384,7 @@ static common_grammar makeGrammar(common_grammar_type type, std::string grammar)
             // The cache is capped at the memory available less a reserve
             // (ggml-cpu.c); this lifts the cap, so Android must find the room
             // (closing background apps, or swapping).
-            if (expertCacheMb > 0 && getPropertyAsBool(params, "expert_cache_no_cap", false)) {
+            if (streamed && getPropertyAsBool(params, "expert_cache_no_cap", false)) {
                 setenv("LLAMA_EXPERT_CACHE_NO_CAP", "1", 1);
             } else {
                 unsetenv("LLAMA_EXPERT_CACHE_NO_CAP");
@@ -385,26 +392,32 @@ static common_grammar makeGrammar(common_grammar_type type, std::string grammar)
             // MoE multiplies of prompt batches on the NPU (rn-llama.cpp enableNpuPromptExperts): the smallest
             // batch it takes, 0 = off; its counters go to npu_prompt_stats_file
             int npuMin = getPropertyAsInt(params, "npu_prompt_experts", 0);
-            if (expertCacheMb > 0 && npuMin > 0) {
+            if (streamed && npuMin > 0) {
                 setenv("LLAMA_NPU_PROMPT_EXPERTS", std::to_string(npuMin).c_str(), 1);
             } else {
                 unsetenv("LLAMA_NPU_PROMPT_EXPERTS");
             }
             // writing on the NPU too: the MB of packed experts it keeps (ggml-hexagon's decode pool), 0 = off
             int npuGenMb = getPropertyAsInt(params, "npu_gen_experts_mb", 0);
-            if (expertCacheMb > 0 && npuMin > 0 && npuGenMb > 0) {
+            if (streamed && npuMin > 0 && npuGenMb > 0) {
                 setenv("LLAMA_NPU_GEN_EXPERTS_MB", std::to_string(npuGenMb).c_str(), 1);
             } else {
                 unsetenv("LLAMA_NPU_GEN_EXPERTS_MB");
             }
+            // experts packed into the pool per written op at most (an expert missing again); -1 every miss at once
+            if (findProperty(params, "npu_gen_admit")) {
+                setenv("LLAMA_NPU_GEN_ADMIT", std::to_string(getPropertyAsInt(params, "npu_gen_admit", 1)).c_str(), 1);
+            } else {
+                unsetenv("LLAMA_NPU_GEN_ADMIT");
+            }
             std::string npuStats = getPropertyAsString(params, "npu_prompt_stats_file");
-            if (expertCacheMb > 0 && npuMin > 0 && !npuStats.empty()) {
+            if (streamed && npuMin > 0 && !npuStats.empty()) {
                 setenv("LLAMA_NPU_PROMPT_STATS_FILE", npuStats.c_str(), 1);
             } else {
                 unsetenv("LLAMA_NPU_PROMPT_STATS_FILE");
             }
             std::string statsFile = getPropertyAsString(params, "expert_cache_stats_file");
-            if (expertCacheMb > 0 && !statsFile.empty()) {
+            if (streamed && !statsFile.empty()) {
                 setenv("LLAMA_EXPERT_CACHE_STATS_FILE", statsFile.c_str(), 1);
             } else {
                 unsetenv("LLAMA_EXPERT_CACHE_STATS_FILE");

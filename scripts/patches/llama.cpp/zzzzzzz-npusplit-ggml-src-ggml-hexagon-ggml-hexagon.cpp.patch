@@ -1,0 +1,179 @@
+NPU writing split: experts in the pool run on the NPU while the CPU computes the missing ones at the same
+time (cpu mask: ggml-cpu's threads other than the first compute the CPU's experts while the first waits on the
+NPU, then joins); an expert missing again is packed into the pool, LLAMA_NPU_GEN_ADMIT per op (default 1, -1:
+every miss at once). LLAMA_EXPERT_CACHE_MB=0 streams the experts with nothing kept (pass-through buffers
+freed at the next op). Named zzzzzzz-npusplit to apply after the zzzzzz-npugen patches of the same files.
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index b8ef190..27bfa04 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -7958,8 +7958,17 @@ struct ggml_hexagon_mmid_offload {
+     int    gen_tokens = 0;
+     uint64_t gen_op_id = 0;
+     std::vector<int32_t> gen_slot;                      // expert -> its slot, this op
+-    std::vector<uint8_t> gen_need;                      // expert -> to read and pack, this op
+-    uint64_t gen_ops = 0, gen_hits = 0, gen_misses = 0, gen_declined = 0;
++    std::vector<uint8_t> gen_need;                      // expert -> for the CPU to read (to pack, or to compute), this op
++    std::vector<uint8_t> gen_cpu;                       // expert -> the CPU computes it, this op (missing from the pool)
++    std::vector<int32_t> gen_ids;                       // this op's ids, n_used x n_tok
++    int    gen_n_cpu = 0;                               // experts on the CPU this op
++    // Misses are computed on the CPU from the expert cache's copy while the NPU computes the hits. An expert
++    // missing again is packed into the pool (LLAMA_NPU_GEN_ADMIT per op at most, default 1), so the pool fills
++    // with the experts that keep coming back without the packing holding up each token. ADMIT < 0: every miss
++    // is packed at once (the first version's way).
++    int    gen_admit = 1;
++    std::unordered_map<uint64_t, uint8_t> gen_missed;  // (tensor, expert) -> times missed
++    uint64_t gen_ops = 0, gen_hits = 0, gen_misses = 0, gen_declined = 0, gen_on_cpu = 0, gen_cpu_ops = 0;
+     uint64_t us_gen_begin = 0, us_gen_reads = 0, us_gen_pack = 0, us_gen_run = 0;
+     const char * gen_last_decline = nullptr;
+ };
+@@ -8173,26 +8182,56 @@ static bool ggml_hexagon_mmid_gen_begin(ggml_hexagon_mmid_offload * o, const str
+     hex_mmid_copy_ids(ids, idbuf.data());
+     o->gen_slot.assign((size_t) n_as, -1);
+     o->gen_need.assign((size_t) n_as, 0);
++    o->gen_cpu.assign((size_t) n_as, 0);
+     o->units.clear();
+     o->gen_op_id++;
+     auto & pool = g->pool->pool;
++    int n_npu = 0, n_cpu = 0, admit_left = o->gen_admit, any_slot = -1;
++    uint64_t hits = 0, packs = 0;
+     for (int32_t e : idbuf) {
+-        if (e < 0 || e >= n_as || o->gen_slot[(size_t) e] >= 0) continue;
+-        bool miss = false;
+-        const int slot = pool.claim(src0, n_as, e, o->gen_op_id, &miss);
+-        if (slot < 0) {
+-            for (int x = 0; x < n_as; x++) if (o->gen_need[(size_t) x]) pool.drop(o->gen_slot[(size_t) x]);
+-            return ggml_hexagon_mmid_gen_decline(o, "the pool is smaller than one op");
+-        }
+-        o->gen_slot[(size_t) e] = slot;
+-        if (miss) {
+-            o->gen_need[(size_t) e] = 1;
+-            o->gen_misses++;
+-            for (int ct = 0; ct < n_col_tiles; ct++) o->units.push_back(e * n_col_tiles + ct);
+-        } else {
+-            o->gen_hits++;
++        if (e < 0 || e >= n_as || o->gen_slot[(size_t) e] >= 0 || o->gen_cpu[(size_t) e]) continue;
++        int slot = pool.find(src0, e);
++        if (slot >= 0) {
++            pool.touch(slot, o->gen_op_id);
++            o->gen_slot[(size_t) e] = slot;
++            hits++;
++            n_npu++;
++            any_slot = slot;
++            continue;
+         }
++        const uint64_t key = ((uint64_t) (uintptr_t) src0 << 12) ^ (uint64_t) e;
++        uint8_t & missed = o->gen_missed[key];
++        if (missed < 255) missed++;
++        if (o->gen_admit < 0 || (admit_left > 0 && missed >= 2)) {
++            bool miss = false;
++            slot = pool.claim(src0, n_as, e, o->gen_op_id, &miss);
++            if (slot >= 0) {
++                admit_left--;
++                o->gen_slot[(size_t) e] = slot;
++                o->gen_need[(size_t) e] = 1;
++                packs++;
++                n_npu++;
++                any_slot = slot;
++                for (int ct = 0; ct < n_col_tiles; ct++) o->units.push_back(e * n_col_tiles + ct);
++                continue;
++            }
++        }
++        // not in the pool: the CPU computes it, from the expert cache's copy, while the NPU does the rest
++        o->gen_cpu[(size_t) e]  = 1;
++        o->gen_need[(size_t) e] = 1;
++        n_cpu++;
++    }
++    if (n_npu == 0) {
++        // nothing of this op is in the pool: all of it on the CPU, as without the NPU
++        o->gen_cpu_ops++;
++        o->gen_on_cpu += (uint64_t) n_cpu;
++        return false;
+     }
++    o->gen_hits   += hits;
++    o->gen_misses += packs;
++    o->gen_on_cpu += (uint64_t) n_cpu;
++    o->gen_n_cpu   = n_cpu;
++    o->gen_ids     = idbuf;
+     // the activations and the ids, by slot, padded to GEN_ROWS tokens (the padding is zeros and token 0's experts)
+     const size_t tok_bytes = (size_t) src1->nb[2];
+     memcpy(g->a->data, src1->data, tok_bytes * (size_t) n_tok);
+@@ -8201,7 +8240,8 @@ static bool ggml_hexagon_mmid_gen_begin(ggml_hexagon_mmid_offload * o, const str
+     for (int t = 0; t < ggml_hexagon_mmid_offload::GEN_ROWS; t++) {
+         for (int j = 0; j < n_used; j++) {
+             const int32_t e = idbuf[(size_t) (t < n_tok ? t : 0) * n_used + j];
+-            gid[t * n_used + j] = e >= 0 && e < n_as ? o->gen_slot[(size_t) e] : 0;
++            // an expert the CPU computes gets any slot of this op: its rows are computed and dropped
++            gid[t * n_used + j] = e >= 0 && e < n_as && o->gen_slot[(size_t) e] >= 0 ? o->gen_slot[(size_t) e] : any_slot;
+         }
+     }
+     o->op_gen  = true;
+@@ -8221,6 +8261,11 @@ static const uint8_t * ggml_hexagon_mmid_need(void * vctx) {
+     return o->op_gen ? o->gen_need.data() : nullptr;
+ }
+ 
++static const uint8_t * ggml_hexagon_mmid_cpu(void * vctx) {
++    auto * o = (ggml_hexagon_mmid_offload *) vctx;
++    return o->op_gen && o->gen_n_cpu > 0 ? o->gen_cpu.data() : nullptr;
++}
++
+ static bool ggml_hexagon_mmid_begin(void * vctx, const struct ggml_tensor * dst) {
+     auto * o = (ggml_hexagon_mmid_offload *) vctx;
+     o->op_gen = false;
+@@ -8319,8 +8364,21 @@ static bool ggml_hexagon_mmid_run(void * vctx) {
+             ggml_hexagon_mmid_write_stats(o);
+             return false;
+         }
+-        // the real tokens' rows; the padding's are dropped
+-        memcpy(o->dst->data, g->out->data, (size_t) g->out->nb[2] * (size_t) o->gen_tokens);
++        // the real tokens' rows; the padding's are dropped, and so are the rows of experts the CPU computes
++        if (o->gen_n_cpu == 0) {
++            memcpy(o->dst->data, g->out->data, (size_t) g->out->nb[2] * (size_t) o->gen_tokens);
++        } else {
++            const int n_used = (int) o->dst->src[2]->ne[0];
++            const size_t row = (size_t) o->dst->ne[0] * sizeof(float);
++            for (int t = 0; t < o->gen_tokens; t++) {
++                for (int j = 0; j < n_used; j++) {
++                    const int32_t e = o->gen_ids[(size_t) t * n_used + j];
++                    if (e >= 0 && (size_t) e < o->gen_cpu.size() && o->gen_cpu[(size_t) e]) continue;
++                    memcpy((char *) o->dst->data + (size_t) j * o->dst->nb[1] + (size_t) t * o->dst->nb[2],
++                           (const char *) g->out->data + (size_t) j * g->out->nb[1] + (size_t) t * g->out->nb[2], row);
++                }
++            }
++        }
+         o->us_gen_run += (uint64_t) (ggml_hexagon_mmid_now_us() - t1);
+         if ((o->gen_ops & 63) == 0) ggml_hexagon_mmid_write_stats(o);
+         return true;
+@@ -8350,6 +8408,7 @@ static void * ggml_backend_hexagon_mmid_offload_new(ggml_backend_t be, struct gg
+     o->sess = static_cast<ggml_hexagon_session *>(be->context);
+     if (const char * p = getenv("LLAMA_NPU_PROMPT_STATS_FILE")) o->stats_path = p;
+     if (const char * p = getenv("LLAMA_NPU_GEN_EXPERTS_MB")) o->gen_budget = (size_t) std::max(0, atoi(p)) << 20;
++    if (const char * p = getenv("LLAMA_NPU_GEN_ADMIT")) o->gen_admit = atoi(p);
+     o->min_tokens   = min_tokens;
+     out->ctx        = o;
+     out->min_tokens = min_tokens;
+@@ -8358,6 +8417,7 @@ static void * ggml_backend_hexagon_mmid_offload_new(ggml_backend_t be, struct gg
+     out->run        = ggml_hexagon_mmid_run;
+     out->decode     = o->gen_budget > 0;
+     out->need       = ggml_hexagon_mmid_need;
++    out->cpu        = ggml_hexagon_mmid_cpu;
+     return o;
+ }
+ 
+@@ -8392,11 +8452,11 @@ static void ggml_backend_hexagon_mmid_offload_stats(void * vctx, char * buf, siz
+         size_t slots = 0;
+         for (auto & p : o->gen_pools) slots += (size_t) p.second.pool.n_slots;
+         snprintf(buf + len, n - (size_t) len,
+-                 " || writing: %llu ops on the NPU (declined %llu)%s · pool %zu experts · %llu already packed, %llu packed now · "
+-                 "begin %.0f ms, expert reads %.0f ms, pack %.0f ms, NPU %.0f ms%s%s",
+-                 (unsigned long long) o->gen_ops, (unsigned long long) o->gen_declined,
++                 " || writing: %llu ops on the NPU (declined %llu, %llu all on the CPU)%s · pool %zu experts · %llu already packed, "
++                 "%llu packed now, %llu on the CPU · begin %.0f ms, expert reads %.0f ms, pack %.0f ms, NPU %.0f ms%s%s",
++                 (unsigned long long) o->gen_ops, (unsigned long long) o->gen_declined, (unsigned long long) o->gen_cpu_ops,
+                  o->gen_failed ? " (off: see the native log)" : !o->gen_planned ? " (sizing the pool)" : "", slots,
+-                 (unsigned long long) o->gen_hits, (unsigned long long) o->gen_misses,
++                 (unsigned long long) o->gen_hits, (unsigned long long) o->gen_misses, (unsigned long long) o->gen_on_cpu,
+                  o->us_gen_begin / 1e3, o->us_gen_reads / 1e3, o->us_gen_pack / 1e3, o->us_gen_run / 1e3,
+                  o->gen_last_decline ? " · last declined: " : "", o->gen_last_decline ? o->gen_last_decline : "");
+     }

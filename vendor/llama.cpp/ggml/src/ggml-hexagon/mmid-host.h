@@ -194,6 +194,21 @@ struct hex_expert_pool {
         return best;
     }
 
+    // The slot holding expert e of `tensor`, or -1; looks only (claim marks it used).
+    int find(const void * tensor, int e) const {
+        auto it = where.find(tensor);
+        if (it == where.end() || e < 0 || (size_t) e >= it->second.size()) return -1;
+        return it->second[(size_t) e];
+    }
+
+    // Mark slot s used by op `op_id` (a hit found with find).
+    void touch(int s, uint64_t op_id) {
+        if (s < 0 || s >= n_slots) return;
+        used[(size_t) s] = ++clock;
+        op[(size_t) s]   = op_id;
+        hits++;
+    }
+
     // Undo a claim whose packing did not happen (the op went back to the CPU): the slot holds nothing usable.
     void drop(int s) {
         if (s < 0 || s >= n_slots || !owner[(size_t) s]) return;
