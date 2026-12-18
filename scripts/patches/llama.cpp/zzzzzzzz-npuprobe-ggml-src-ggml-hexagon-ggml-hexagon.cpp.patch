@@ -1,0 +1,217 @@
+NPU call probe (LLAMA_NPU_CALL_PROBE=1): once, when the MoE offload is made, times what single NPU calls cost
+for writing and logs it as "ggml-hex: probe:" lines: a tiny add (the floor), today's one-token expert multiply
+over 64 MB and 512 MB pools, with 32 rows, with 4 CPU threads copying memory meanwhile, and a layer's whole
+expert block (gate, up, down, activation, router weights, sum) built up step by step in one call. Synthetic
+zeroed IQ2_XXS experts of Qwen4-35B-A3B's shape. Named zzzzzzzz-npuprobe to apply after the npusplit patches.
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 27bfa04..b6ae296 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -14,6 +14,8 @@
+ #endif
+ #include <mutex>
+ #include <thread>
++#include <atomic>
++#include "ggml-alloc.h"
+ #include <cstddef>
+ #include <stdexcept>
+ #include <string>
+@@ -8400,6 +8402,187 @@ static bool ggml_hexagon_mmid_run(void * vctx) {
+     return true;
+ }
+ 
++// ** NPU call probe (LLAMA_NPU_CALL_PROBE=1): what one call to the NPU costs when writing, measured once at load and
++// logged ("ggml-hex: probe: ..."). Synthetic IQ2_XXS experts of Qwen4-35B-A3B's shape (2048 x 512, 8 used),
++// the pool's memory zeroed (the timing does not depend on the values). Each case runs 3 times to warm up, then 20
++// times; the median call is reported. Cases:
++//   floor          an add of two short vectors: the cost of any trip
++//   multiply P=…   today's writing call, one expert multiply of 8 rows (1 token padded), over pools of P slots
++//   rows R         the same with R rows (tokens) per call
++//   busy CPU       today's call while 4 CPU threads copy memory (does CPU work alongside slow the NPU?)
++//   block +…       a layer's whole expert block in one call, built up step by step: gate+up+down, +activation,
++//                  +router weights, +the sum of the 8 experts (each step only where the NPU takes that op)
++namespace {
++struct hex_probe_graph {
++    ggml_context * ctx = nullptr;
++    ggml_cgraph *  gf = nullptr;
++    std::vector<ggml_backend_buffer_t> bufs;
++    ~hex_probe_graph() {
++        for (auto b : bufs) if (b) ggml_backend_buffer_free(b);
++        if (ctx) ggml_free(ctx);
++    }
++};
++}
++
++static size_t hex_probe_matrix_size(enum ggml_type type, int64_t ne0, int64_t ne1) {
++    return (size_t) (hex_round_up(ne1, 32) / 32) * 32 * ggml_hexagon_tiled_row_size(type, ne0);
++}
++
++// An expert tensor of P slots in its own zeroed shared buffer, marked packed (as the writing pool's are).
++static ggml_tensor * hex_probe_experts(ggml_hexagon_mmid_offload * o, hex_probe_graph & g, int64_t k, int64_t n, int P) {
++    ggml_tensor * w = ggml_new_tensor_3d(g.ctx, GGML_TYPE_IQ2_XXS, k, n, P);
++    const size_t ms = hex_probe_matrix_size(GGML_TYPE_IQ2_XXS, k, n);
++    auto buft = ggml_backend_get_default_buffer_type(o->be);
++    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, ms * (size_t) P);
++    if (!buf) return nullptr;
++    g.bufs.push_back(buf);
++    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buf);
++    memset(base, 0, ms * (size_t) P);
++    if (ggml_backend_tensor_alloc(buf, w, base) != GGML_STATUS_SUCCESS) return nullptr;
++    ((ggml_hexagon_tensor_extra *) w->extra)->flags |= GGML_HEXAGON_TENSOR_REPACK | GGML_HEXAGON_TENSOR_WEIGHT;
++    return w;
++}
++
++// Allocate the graph's other tensors, fill the inputs, check the multiplies have an HMX plan.
++static bool hex_probe_finish(ggml_hexagon_mmid_offload * o, hex_probe_graph & g, ggml_tensor * out, int n_as, const char ** why) {
++    auto buft = ggml_backend_get_default_buffer_type(o->be);
++    g.gf = ggml_new_graph_custom(g.ctx, 64, false);
++    ggml_build_forward_expand(g.gf, out);
++    ggml_backend_buffer_t rest = ggml_backend_alloc_ctx_tensors_from_buft(g.ctx, buft);
++    if (!rest) { *why = "could not allocate"; return false; }
++    g.bufs.push_back(rest);
++    for (int i = 0; i < ggml_graph_n_nodes(g.gf); i++) {
++        ggml_tensor * t = ggml_graph_node(g.gf, i);
++        if (t->op == GGML_OP_MUL_MAT_ID) {
++            htp_mm_kernel_params kp;
++            ggml_hexagon_precompute_matmul_params(o->sess, t->src[0], t->src[1], t, &kp);
++            if (kp.kernel_type != HTP_MM_KERNEL_HMX_2D || (size_t) kp.vtcm_size > o->sess->vtcm_size) { *why = "no HMX plan"; return false; }
++        } else if (t->op != GGML_OP_NONE && !ggml_backend_supports_op(o->be, t)) {
++            *why = ggml_op_desc(t);
++            return false;
++        }
++    }
++    // the graph's leaves: activations small and random, ids spread over the pool, router weights 1/8
++    uint32_t seed = 12345;
++    for (int i = 0; i < g.gf->n_leafs; i++) {
++        ggml_tensor * t = g.gf->leafs[i];
++        if (!t->data || t->type == GGML_TYPE_IQ2_XXS) continue;
++        if (t->type == GGML_TYPE_I32) {
++            int32_t * d = (int32_t *) t->data;
++            for (int64_t j = 0; j < ggml_nelements(t); j++) { seed = seed * 1664525u + 1013904223u; d[j] = (int32_t) (seed % (uint32_t) n_as); }
++        } else if (t->type == GGML_TYPE_F32) {
++            float * d = (float *) t->data;
++            const bool weights = t->ne[0] == 1;
++            for (int64_t j = 0; j < ggml_nelements(t); j++) { seed = seed * 1664525u + 1013904223u; d[j] = weights ? 0.125f : ((seed >> 8) % 2001) / 1000.0f - 1.0f; }
++        }
++    }
++    return true;
++}
++
++// The median of 20 calls (after 3 to warm up), in ms; < 0 when a call failed.
++static double hex_probe_time(ggml_hexagon_mmid_offload * o, hex_probe_graph & g) {
++    std::vector<double> ms;
++    for (int i = 0; i < 23; i++) {
++        const int64_t t0 = ggml_hexagon_mmid_now_us();
++        ggml_status st = ggml_backend_graph_compute(o->be, g.gf);
++        ggml_backend_synchronize(o->be);
++        if (st != GGML_STATUS_SUCCESS || o->sess->last_error > HTP_STATUS_OK) return -1.0;
++        if (i >= 3) ms.push_back((ggml_hexagon_mmid_now_us() - t0) / 1000.0);
++    }
++    std::sort(ms.begin(), ms.end());
++    return ms[ms.size() / 2];
++}
++
++static void hex_probe_report(const char * name, double ms, const char * why) {
++    if (why) GGML_LOG_INFO("ggml-hex: probe: %-26s skipped (%s)\n", name, why);
++    else if (ms < 0) GGML_LOG_INFO("ggml-hex: probe: %-26s failed on the NPU\n", name);
++    else GGML_LOG_INFO("ggml-hex: probe: %-26s %.2f ms per call\n", name, ms);
++}
++
++// One expert multiply of `rows` rows over P slots (today's writing call). busy: 4 CPU threads copying memory meanwhile.
++static void hex_probe_multiply(ggml_hexagon_mmid_offload * o, const char * name, int P, int rows, bool busy) {
++    hex_probe_graph g;
++    ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(64, false), nullptr, true };
++    g.ctx = ggml_init(ip);
++    const char * why = nullptr;
++    ggml_tensor * w = g.ctx ? hex_probe_experts(o, g, 2048, 512, P) : nullptr;
++    if (!w) { hex_probe_report(name, 0, "could not allocate the pool"); return; }
++    ggml_tensor * a   = ggml_new_tensor_3d(g.ctx, GGML_TYPE_F32, 2048, 1, rows);
++    ggml_tensor * ids = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, 8, rows);
++    ggml_tensor * out = ggml_mul_mat_id(g.ctx, w, a, ids);
++    if (!hex_probe_finish(o, g, out, P, &why)) { hex_probe_report(name, 0, why); return; }
++    std::atomic<bool> stop{ false };
++    std::vector<std::thread> th;
++    if (busy) {
++        for (int i = 0; i < 4; i++) th.emplace_back([&stop]() {
++            std::vector<uint8_t> a((size_t) 32 << 20, 1), b((size_t) 32 << 20, 2);
++            while (!stop.load(std::memory_order_relaxed)) memcpy(b.data(), a.data(), a.size());
++        });
++    }
++    const double ms = hex_probe_time(o, g);
++    stop = true;
++    for (auto & t : th) t.join();
++    hex_probe_report(name, ms, nullptr);
++}
++
++// A layer's whole expert block for one token (8 rows) in one call, up to `steps`: 1 gate+up+down, 2 +activation,
++// 3 +router weights, 4 +the sum of the 8 experts.
++static void hex_probe_block(ggml_hexagon_mmid_offload * o, const char * name, int P, int steps) {
++    hex_probe_graph g;
++    ggml_init_params ip = { ggml_tensor_overhead() * 48 + ggml_graph_overhead_custom(64, false), nullptr, true };
++    g.ctx = ggml_init(ip);
++    const int R = ggml_hexagon_mmid_offload::GEN_ROWS;
++    const char * why = nullptr;
++    ggml_tensor * wg = g.ctx ? hex_probe_experts(o, g, 2048, 512, P) : nullptr;
++    ggml_tensor * wu = wg ? hex_probe_experts(o, g, 2048, 512, P) : nullptr;
++    ggml_tensor * wd = wu ? hex_probe_experts(o, g, 512, 2048, P) : nullptr;
++    if (!wd) { hex_probe_report(name, 0, "could not allocate the pools"); return; }
++    ggml_tensor * a   = ggml_new_tensor_3d(g.ctx, GGML_TYPE_F32, 2048, 1, R);
++    ggml_tensor * ids = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, 8, R);
++    ggml_tensor * gate = ggml_mul_mat_id(g.ctx, wg, a, ids);   // [512, 8, R]
++    ggml_tensor * up   = ggml_mul_mat_id(g.ctx, wu, a, ids);
++    ggml_tensor * h    = steps >= 2 ? ggml_swiglu_split(g.ctx, gate, up) : ggml_add(g.ctx, gate, up);
++    ggml_tensor * out  = ggml_mul_mat_id(g.ctx, wd, h, ids);   // [2048, 8, R]
++    if (steps >= 3) {
++        ggml_tensor * wts = ggml_new_tensor_3d(g.ctx, GGML_TYPE_F32, 1, 8, R);
++        out = ggml_mul(g.ctx, out, wts);
++    }
++    if (steps >= 4) {
++        ggml_tensor * sum = ggml_view_2d(g.ctx, out, 2048, R, out->nb[2], 0);
++        for (int j = 1; j < 8; j++) {
++            sum = ggml_add(g.ctx, sum, ggml_view_2d(g.ctx, out, 2048, R, out->nb[2], (size_t) j * out->nb[1]));
++        }
++        out = sum;
++    }
++    if (!hex_probe_finish(o, g, out, P, &why)) { hex_probe_report(name, 0, why); return; }
++    hex_probe_report(name, hex_probe_time(o, g), nullptr);
++}
++
++static void ggml_hexagon_mmid_call_probe(ggml_hexagon_mmid_offload * o) {
++    GGML_LOG_INFO("ggml-hex: probe: NPU call costs for writing (median of 20 calls; Qwen4-35B-A3B expert shapes, IQ2_XXS)\n");
++    {
++        hex_probe_graph g;
++        ggml_init_params ip = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(64, false), nullptr, true };
++        g.ctx = ggml_init(ip);
++        const char * why = nullptr;
++        ggml_tensor * x = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, 1024);
++        ggml_tensor * y = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, 1024);
++        ggml_tensor * out = ggml_add(g.ctx, x, y);
++        if (hex_probe_finish(o, g, out, 1, &why)) hex_probe_report("floor (a tiny add)", hex_probe_time(o, g), nullptr);
++        else hex_probe_report("floor (a tiny add)", 0, why);
++    }
++    hex_probe_multiply(o, "multiply, pool 64 MB", 128, ggml_hexagon_mmid_offload::GEN_ROWS, false);
++    hex_probe_multiply(o, "multiply, pool 512 MB", 1024, ggml_hexagon_mmid_offload::GEN_ROWS, false);
++    hex_probe_multiply(o, "multiply, 32 rows", 128, 32, false);
++    hex_probe_multiply(o, "multiply, busy CPU", 128, ggml_hexagon_mmid_offload::GEN_ROWS, true);
++    hex_probe_block(o, "block: gate+up+down", 128, 1);
++    hex_probe_block(o, "block: +activation", 128, 2);
++    hex_probe_block(o, "block: +router weights", 128, 3);
++    hex_probe_block(o, "block: +sum (whole block)", 128, 4);
++    GGML_LOG_INFO("ggml-hex: probe: done (per written token: today's way 120 multiplies; the block way 40 blocks)\n");
++}
++
+ // For the app: an offload over this Hexagon backend, NULL when it cannot. Register it with ggml_cpu_set_mmid_offload.
+ static void * ggml_backend_hexagon_mmid_offload_new(ggml_backend_t be, struct ggml_cpu_mmid_offload * out, int min_tokens) {
+     if (!be || !out) return nullptr;
+@@ -8418,6 +8601,9 @@ static void * ggml_backend_hexagon_mmid_offload_new(ggml_backend_t be, struct gg
+     out->decode     = o->gen_budget > 0;
+     out->need       = ggml_hexagon_mmid_need;
+     out->cpu        = ggml_hexagon_mmid_cpu;
++    if (const char * p = getenv("LLAMA_NPU_CALL_PROBE")) {
++        if (atoi(p) > 0) ggml_hexagon_mmid_call_probe(o);
++    }
+     return o;
+ }
+ 

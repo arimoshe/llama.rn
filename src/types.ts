@@ -207,6 +207,12 @@ export type NativeContextParams = {
    */
   npu_gen_admit?: number
   /**
+   * With npu_prompt_experts: time what single NPU calls cost for writing once at load (a tiny call, today's
+   * expert multiply over two pool sizes, more rows, with the CPU busy, and a whole layer's expert block), logged
+   * natively as "ggml-hex: probe: ..." lines. Adds a few seconds to the load.
+   */
+  npu_call_probe?: boolean
+  /**
    * With expert_cache_mb ignored: the experts still streamed from the file, but no expert cache (each op reads
    * exactly its experts into buffers freed at the next op), for the NPU's pool to have the memory. No prefetch.
    */

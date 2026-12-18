@@ -404,6 +404,12 @@ static common_grammar makeGrammar(common_grammar_type type, std::string grammar)
             } else {
                 unsetenv("LLAMA_NPU_GEN_EXPERTS_MB");
             }
+            // the NPU call-cost probe, run once when the offload is made (ggml-hexagon, logged as "ggml-hex: probe:")
+            if (streamed && npuMin > 0 && getPropertyAsBool(params, "npu_call_probe", false)) {
+                setenv("LLAMA_NPU_CALL_PROBE", "1", 1);
+            } else {
+                unsetenv("LLAMA_NPU_CALL_PROBE");
+            }
             // experts packed into the pool per written op at most (an expert missing again); -1 every miss at once
             if (findProperty(params, "npu_gen_admit")) {
                 setenv("LLAMA_NPU_GEN_ADMIT", std::to_string(getPropertyAsInt(params, "npu_gen_admit", 1)).c_str(), 1);
