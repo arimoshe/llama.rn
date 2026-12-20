@@ -198,7 +198,10 @@ int main(int argc, char **argv) {
         dir.empty() ? "ram" : "disk", a2.reused, a2.prompt, a3.reused, exact ? "yes" : "NO");
     if (!dir.empty()) {
         size_t n = 0, bytes = 0;
-        for (const auto &e : std::filesystem::directory_iterator(dir)) { n++; bytes += e.file_size(); }
+        // one folder per model setup since snapshots outlive the context
+        for (const auto &e : std::filesystem::recursive_directory_iterator(dir)) {
+            if (e.is_regular_file()) { n++; bytes += e.file_size(); }
+        }
         std::printf("stored snapshots: %zu files, %.1f MiB\n", n, bytes / (1024.0 * 1024.0));
     }
     return exact ? 0 : 1;

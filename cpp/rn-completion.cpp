@@ -237,6 +237,9 @@ void llama_rn_context_completion::probeStateCache() {
     }
 }
 
+// See prefill_interval in nextToken.
+static const llama_pos RN_DISK_PREFILL_INTERVAL = 4096;
+
 static void rn_drop_checkpoint_file(const rn_state_checkpoint &c) {
     if (!c.file.empty()) {
         unlink(c.file.c_str());
@@ -1791,11 +1794,21 @@ completion_token_output llama_rn_context_completion::nextToken()
             embd.push_back(llama_vocab_bos(vocab));
         }
     }
-    // Interval fallback (0 = off): only for cold prompts with no message
+    // Interval fallback (0 = off): for cold prompts with no message
     // boundaries (prompt_checkpoint_pending is cold-ingest-only, see loadPrompt).
+    // With snapshots on storage, also every RN_DISK_PREFILL_INTERVAL tokens of
+    // any long read, boundaries or not, warm or cold: a long prompt's first
+    // block can run to thousands of tokens with no boundary inside, and a call
+    // killed while reading it (the app swept away, a crash) left nothing, so
+    // the next try read it all again (a 14,800-token campaign prompt, three
+    // times, 2026-12-20). Now it resumes from the last one.
+    const llama_pos remaining = (llama_pos) embd.size() - n_past;
     const llama_pos prefill_interval =
         (state_cache_enabled && prompt_checkpoint_pending && boundary_ckpts.empty())
             ? (llama_pos) state_ckpt_prefill_interval
+        : (state_cache_enabled && stateCacheOnDisk() && state_cache_capture_allowed &&
+           !mtp_draft_mem_shared && !shouldUseMTP() && remaining > RN_DISK_PREFILL_INTERVAL)
+            ? RN_DISK_PREFILL_INTERVAL
             : 0;
 
     bool tg = true;
@@ -2052,6 +2065,10 @@ completion_token_output llama_rn_context_completion::nextToken()
         else if (prefill_interval > 0 && n_past < (llama_pos) num_prompt_tokens &&
                  n_past % prefill_interval == 0) {
             captureStateCheckpoint();
+            if (prefill_interval == RN_DISK_PREFILL_INTERVAL) {
+                LOG_INFO("state checkpoint saved at %d of %zu prompt tokens (every %d of a long read, on storage)",
+                    n_past, num_prompt_tokens, (int) RN_DISK_PREFILL_INTERVAL);
+            }
         }
     }
 

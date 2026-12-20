@@ -142,6 +142,7 @@ rnllama_test(olala_probe olala_probe.cpp NATIVE_SIMD)
 
 # Prompt state snapshots on storage: reuse across interleaved prompt kinds.
 rnllama_test(snapshot_probe snapshot_probe.cpp NATIVE_SIMD)
+rnllama_test(interval_snapshot_probe interval_snapshot_probe.cpp NATIVE_SIMD)
 
 # The NPU MUL_MAT_ID offload's host side (ggml-hexagon/mmid-host.h) on a real model, the NPU stood in for.
 rnllama_test(npu_offload_probe npu_offload_probe.cpp NATIVE_SIMD)
